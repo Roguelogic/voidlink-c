@@ -20,6 +20,7 @@ extern struct sockaddr_storage LocalAddr;
 extern SOCKADDR_LEN AddrLen;
 extern int AppVersionQuad[4];
 extern STREAM_CONFIGURATION StreamConfig;
+extern LI_VIDEO_TRANSPORT VideoTransport;
 extern CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 extern DECODER_RENDERER_CALLBACKS VideoCallbacks;
 extern AUDIO_RENDERER_CALLBACKS AudioCallbacks;
@@ -106,6 +107,10 @@ extern uint32_t EncryptionFeaturesEnabled;
 #define ML_FF_DS5_HAPTICS_IR_V2 0x08 // Client selected simulated DualSense and accepts authored IR v2
 
 #define UDP_RECV_POLL_TIMEOUT_MS 100
+
+#define USB_VIDEO_TRANSPORT_VERSION "1"
+#define USB_VIDEO_TRANSPORT_SDP_ATTRIBUTE "x-ml-video.usbStreamVersion"
+#define USB_VIDEO_TRANSPORT_RTSP_HEADER "X-SS-USB-Video-Version"
 
 // At this value or above, we will request high quality audio unless CAPABILITY_SLOW_OPUS_DECODER
 // is set on the audio renderer.

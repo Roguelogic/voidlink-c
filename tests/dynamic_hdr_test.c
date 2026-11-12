@@ -15,6 +15,7 @@ struct sockaddr_storage LocalAddr;
 SOCKADDR_LEN AddrLen;
 int AppVersionQuad[4];
 STREAM_CONFIGURATION StreamConfig;
+LI_VIDEO_TRANSPORT VideoTransport;
 CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 DECODER_RENDERER_CALLBACKS VideoCallbacks;
 AUDIO_RENDERER_CALLBACKS AudioCallbacks;
@@ -90,6 +91,14 @@ static void testFallbackParsing(void) {
             "fallback suffix is rejected");
 }
 
+static int unusedVideoRead(void* context, void* buffer, int capacity, int timeoutMs) {
+    (void)context;
+    (void)buffer;
+    (void)capacity;
+    (void)timeoutMs;
+    abort();
+}
+
 static void testSdpAttributes(void) {
     char* payload;
     int payloadLength;
@@ -115,7 +124,16 @@ static void testSdpAttributes(void) {
     payload = getSdpPayloadForStreamConfig(0, &payloadLength);
     require(payload != NULL, "legacy SDP generated");
     require(strstr(payload, "dynamicHdrCaps") == NULL, "legacy SDP omits dynamic HDR");
+    require(strstr(payload, "usbStreamVersion") == NULL, "network video SDP omits USB transport");
     free(payload);
+
+    VideoTransport.read = unusedVideoRead;
+    payload = getSdpPayloadForStreamConfig(0, &payloadLength);
+    require(payload != NULL, "USB video SDP generated");
+    require(strstr(payload, "a=x-ml-video.usbStreamVersion:1 \r\n") != NULL,
+            "USB video version serialized");
+    free(payload);
+    VideoTransport.read = NULL;
 
     StreamConfig.dynamicHdrCaps = DYNAMIC_HDR_CAPS_HDR10_PLUS | DYNAMIC_HDR_CAPS_DOLBY_VISION_81;
     StreamConfig.dolbyVisionDirectSurface = 1;

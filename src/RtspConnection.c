@@ -1463,6 +1463,16 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             goto Exit;
         }
 
+        if (VideoTransport.read != NULL) {
+            const char* version = getOptionContent(response.options, USB_VIDEO_TRANSPORT_RTSP_HEADER);
+            if (version == NULL || strcmp(version, USB_VIDEO_TRANSPORT_VERSION) != 0) {
+                Limelog("Host did not accept USB video transport v%s\n", USB_VIDEO_TRANSPORT_VERSION);
+                ret = ML_ERROR_VIDEO_TRANSPORT_UNSUPPORTED;
+                freeMessage(&response);
+                goto Exit;
+            }
+        }
+
         parseDynamicHdrNegotiation(&response);
         freeMessage(&response);
     }

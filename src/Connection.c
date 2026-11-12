@@ -14,6 +14,7 @@ struct sockaddr_storage LocalAddr;
 SOCKADDR_LEN AddrLen;
 int AppVersionQuad[4];
 STREAM_CONFIGURATION StreamConfig;
+LI_VIDEO_TRANSPORT VideoTransport;
 CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 DECODER_RENDERER_CALLBACKS VideoCallbacks;
 AUDIO_RENDERER_CALLBACKS AudioCallbacks;
@@ -153,6 +154,7 @@ void LiStopConnection(void) {
         Limelog("done\n");
     }
     LC_ASSERT(stage == STAGE_NONE);
+    memset(&VideoTransport, 0, sizeof(VideoTransport));
     
     if (RemoteAddrString != NULL) {
         free(RemoteAddrString);
@@ -226,6 +228,14 @@ static bool parseRtspPortNumberFromUrl(const char* rtspSessionUrl, uint16_t* por
 int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig, PCONNECTION_LISTENER_CALLBACKS clCallbacks,
     PDECODER_RENDERER_CALLBACKS drCallbacks, PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags,
     void* audioContext, int arFlags) {
+    return LiStartConnectionWithVideoTransport(serverInfo, streamConfig, clCallbacks, drCallbacks, arCallbacks,
+                                               renderContext, drFlags, audioContext, arFlags, NULL);
+}
+
+int LiStartConnectionWithVideoTransport(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig,
+    PCONNECTION_LISTENER_CALLBACKS clCallbacks, PDECODER_RENDERER_CALLBACKS drCallbacks,
+    PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags, void* audioContext, int arFlags,
+    const LI_VIDEO_TRANSPORT* videoTransport) {
     int err;
 
     SunshineMacNativeTouchWorkaroundSupported = false;
@@ -313,6 +323,15 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
 
     alreadyTerminated = false;
     ConnectionInterrupted = false;
+
+    if (videoTransport != NULL) {
+        if (videoTransport->read == NULL || !IS_SUNSHINE()) {
+            Limelog("USB video requires a read callback and a compatible Sunshine host\n");
+            err = ML_ERROR_VIDEO_TRANSPORT_UNSUPPORTED;
+            goto Cleanup;
+        }
+        VideoTransport = *videoTransport;
+    }
     
     // Validate the audio configuration
     if (MAGIC_BYTE_FROM_AUDIO_CONFIG(StreamConfig.audioConfiguration) != 0xCA ||
@@ -329,6 +348,13 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     if (StreamConfig.packetSize == 0) {
         Limelog("Invalid packet size specified\n");
         err = -1;
+        goto Cleanup;
+    }
+    if (VideoTransport.read != NULL &&
+            (StreamConfig.packetSize <= (int)sizeof(ENC_VIDEO_HEADER) ||
+             StreamConfig.packetSize > UINT16_MAX - MAX_RTP_HEADER_SIZE)) {
+        Limelog("Invalid packet size for USB video\n");
+        err = ML_ERROR_VIDEO_TRANSPORT_PROTOCOL;
         goto Cleanup;
     }
 

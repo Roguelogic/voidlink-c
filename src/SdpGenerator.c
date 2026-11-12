@@ -282,6 +282,9 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
         }
         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, moonlightFeatureFlags);
         err |= addAttributeString(&optionHead, "x-ml-general.featureFlags", payloadStr);
+        if (VideoTransport.read != NULL) {
+            err |= addAttributeString(&optionHead, USB_VIDEO_TRANSPORT_SDP_ATTRIBUTE, USB_VIDEO_TRANSPORT_VERSION);
+        }
 
         // Sunshine replies with x-ss-general.penBarrelRoll only when it can
         // parse SS_PEN_BARREL_ROLL_PACKET and route the value to its pen backend.

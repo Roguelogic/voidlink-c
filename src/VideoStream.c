@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "VideoStreamFraming.h"
 
 #define FIRST_FRAME_MAX 1500
 #define FIRST_FRAME_TIMEOUT_SEC 10
@@ -87,9 +88,11 @@ static void VideoReceiveThreadProc(void* context) {
     char* buffer;
     char* encryptedBuffer;
     int queueStatus;
-    bool useSelect;
+    bool useSelect = false;
     int waitingForVideoMs;
     bool encrypted;
+    bool useUsbVideo = VideoTransport.read != NULL;
+    VIDEO_STREAM_FRAMING framing = { 0 };
 
     // High priority for video, but less than audio
     PltSetThreadPriority(QOS_CLASS_USER_INITIATED);
@@ -101,13 +104,9 @@ static void VideoReceiveThreadProc(void* context) {
     bufferSize = decryptedSize + sizeof(RTPV_QUEUE_ENTRY);
     buffer = NULL;
 
-    if (setNonFatalRecvTimeoutMs(rtpSocket, UDP_RECV_POLL_TIMEOUT_MS) < 0) {
+    if (!useUsbVideo && setNonFatalRecvTimeoutMs(rtpSocket, UDP_RECV_POLL_TIMEOUT_MS) < 0) {
         // SO_RCVTIMEO failed, so use select() to wait
         useSelect = true;
-    }
-    else {
-        // SO_RCVTIMEO timeout set for recv()
-        useSelect = false;
     }
 
     // Allocate a staging buffer to use for each received packet
@@ -124,6 +123,7 @@ static void VideoReceiveThreadProc(void* context) {
     }
 
     waitingForVideoMs = 0;
+    uint64_t receiveStartTimeMs = useUsbVideo ? PltGetMillis() : 0;
     while (!PltIsThreadInterrupted(&receiveThread)) {
         PRTP_PACKET packet;
 
@@ -136,33 +136,59 @@ static void VideoReceiveThreadProc(void* context) {
             }
         }
 
-        err = recvUdpSocket(rtpSocket,
-                            encrypted ? encryptedBuffer : buffer,
-                            receiveSize,
-                            useSelect);
+        char* receiveBuffer = encrypted ? encryptedBuffer : buffer;
+        if (useUsbVideo) {
+            err = readFramedVideoPacket(&framing, &VideoTransport, receiveBuffer, minSize,
+                                        receiveSize, UDP_RECV_POLL_TIMEOUT_MS);
+        }
+        else {
+            err = recvUdpSocket(rtpSocket, receiveBuffer, receiveSize, useSelect);
+        }
         if (err < 0) {
-            Limelog("Video Receive: recvUdpSocket() failed: %d\n", (int)LastSocketError());
-            ListenerCallbacks.connectionTerminated(LastSocketFail());
+            if (useUsbVideo) {
+                Limelog("USB video transport failed: %d\n", err);
+                ListenerCallbacks.connectionTerminated(err);
+            }
+            else {
+                Limelog("Video Receive: recvUdpSocket() failed: %d\n", (int)LastSocketError());
+                ListenerCallbacks.connectionTerminated(LastSocketFail());
+            }
             break;
         }
-        else if  (err == 0) {
+        else if (err == 0) {
             if (!receivedDataFromPeer) {
                 // If we wait many seconds without ever receiving a video packet,
                 // assume something is broken and terminate the connection.
-                waitingForVideoMs += UDP_RECV_POLL_TIMEOUT_MS;
+                if (useUsbVideo) {
+                    waitingForVideoMs = (int)(PltGetMillis() - receiveStartTimeMs);
+                }
+                else {
+                    waitingForVideoMs += UDP_RECV_POLL_TIMEOUT_MS;
+                }
                 if (waitingForVideoMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
                     Limelog("Terminating connection due to lack of video traffic\n");
                     ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_TRAFFIC);
                     break;
                 }
             }
+#ifndef LC_FUZZING
+            else if (useUsbVideo && !receivedFullFrame &&
+                     PltGetMillis() - firstDataTimeMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
+                Limelog("Terminating connection due to lack of a successful USB video frame\n");
+                ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_FRAME);
+                break;
+            }
+#endif
 
-            // Receive timed out; try again
+            // No complete packet yet; try again
             continue;
         }
 
         if (!receivedDataFromPeer) {
             receivedDataFromPeer = true;
+            if (useUsbVideo) {
+                waitingForVideoMs = (int)(PltGetMillis() - receiveStartTimeMs);
+            }
             Limelog("Received first video packet after %d ms\n", waitingForVideoMs);
 
             firstDataTimeMs = PltGetMillis();
@@ -290,7 +316,9 @@ void stopVideoStream(void) {
     // Wake up client code that may be waiting on the decode unit queue
     stopVideoDepacketizer();
 
-    PltInterruptThread(&udpPingThread);
+    if (VideoTransport.read == NULL) {
+        PltInterruptThread(&udpPingThread);
+    }
     PltInterruptThread(&receiveThread);
     if ((VideoCallbacks.capabilities & (CAPABILITY_DIRECT_SUBMIT | CAPABILITY_PULL_RENDERER)) == 0) {
         PltInterruptThread(&decoderThread);
@@ -300,7 +328,9 @@ void stopVideoStream(void) {
         shutdownTcpSocket(firstFrameSocket);
     }
 
-    PltJoinThread(&udpPingThread);
+    if (VideoTransport.read == NULL) {
+        PltJoinThread(&udpPingThread);
+    }
     PltJoinThread(&receiveThread);
     if ((VideoCallbacks.capabilities & (CAPABILITY_DIRECT_SUBMIT | CAPABILITY_PULL_RENDERER)) == 0) {
         PltJoinThread(&decoderThread);
@@ -333,14 +363,16 @@ int startVideoStream(void* rendererContext, int drFlags) {
         return err;
     }
 
-    int recvPackets = (StreamConfig.streamingRemotely == STREAM_CFG_REMOTE)
-        ? RTP_RECV_PACKETS_REMOTE : RTP_RECV_PACKETS_LOCAL;
-    rtpSocket = bindUdpSocket(RemoteAddr.ss_family, &LocalAddr, AddrLen,
-                              recvPackets * (StreamConfig.packetSize + MAX_RTP_HEADER_SIZE),
-                              SOCK_QOS_TYPE_VIDEO);
-    if (rtpSocket == INVALID_SOCKET) {
-        VideoCallbacks.cleanup();
-        return LastSocketError();
+    if (VideoTransport.read == NULL) {
+        int recvPackets = (StreamConfig.streamingRemotely == STREAM_CFG_REMOTE)
+            ? RTP_RECV_PACKETS_REMOTE : RTP_RECV_PACKETS_LOCAL;
+        rtpSocket = bindUdpSocket(RemoteAddr.ss_family, &LocalAddr, AddrLen,
+                                  recvPackets * (StreamConfig.packetSize + MAX_RTP_HEADER_SIZE),
+                                  SOCK_QOS_TYPE_VIDEO);
+        if (rtpSocket == INVALID_SOCKET) {
+            VideoCallbacks.cleanup();
+            return LastSocketError();
+        }
     }
 
     VideoCallbacks.start();
@@ -348,7 +380,10 @@ int startVideoStream(void* rendererContext, int drFlags) {
     err = PltCreateThread("VideoRecv", VideoReceiveThreadProc, NULL, &receiveThread);
     if (err != 0) {
         VideoCallbacks.stop();
-        closeSocket(rtpSocket);
+        if (rtpSocket != INVALID_SOCKET) {
+            closeSocket(rtpSocket);
+            rtpSocket = INVALID_SOCKET;
+        }
         VideoCallbacks.cleanup();
         return err;
     }
@@ -359,10 +394,17 @@ int startVideoStream(void* rendererContext, int drFlags) {
             VideoCallbacks.stop();
             PltInterruptThread(&receiveThread);
             PltJoinThread(&receiveThread);
-            closeSocket(rtpSocket);
+            if (rtpSocket != INVALID_SOCKET) {
+                closeSocket(rtpSocket);
+                rtpSocket = INVALID_SOCKET;
+            }
             VideoCallbacks.cleanup();
             return err;
         }
+    }
+
+    if (VideoTransport.read != NULL) {
+        return 0;
     }
 
     if (AppVersionQuad[0] == 3) {

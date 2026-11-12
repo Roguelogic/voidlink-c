@@ -473,6 +473,13 @@ typedef void(*ConnListenerConnectionTerminated)(int errorCode);
 // already been established.
 #define ML_ERROR_CONTROL_UNEXPECTED_DISCONNECT -106
 
+// The alternate video byte stream closed or could no longer be read.
+#define ML_ERROR_VIDEO_TRANSPORT_DISCONNECTED -107
+// The alternate video packet framing or configured packet size was invalid.
+#define ML_ERROR_VIDEO_TRANSPORT_PROTOCOL -108
+// The requested video transport was unavailable or rejected by the host.
+#define ML_ERROR_VIDEO_TRANSPORT_UNSUPPORTED -109
+
 // This callback is invoked to log debug message
 typedef void(*ConnListenerLogMessage)(const char* format, ...);
 
@@ -640,6 +647,33 @@ void LiInitializeServerInformation(PSERVER_INFORMATION serverInfo);
 int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig, PCONNECTION_LISTENER_CALLBACKS clCallbacks,
     PDECODER_RENDERER_CALLBACKS drCallbacks, PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags,
     void* audioContext, int arFlags);
+
+// Read at most capacity bytes from the connected video byte stream. Return the
+// number of bytes read, 0 if no bytes are available within timeoutMs, or a
+// negative value on EOF or permanent failure. Called on the video receive
+// thread. Honor timeoutMs so stopping the session can join that thread.
+typedef int (*LiVideoTransportRead)(void* context, void* buffer, int capacity, int timeoutMs);
+
+typedef struct _LI_VIDEO_TRANSPORT {
+    LiVideoTransportRead read;
+    void* context;
+} LI_VIDEO_TRANSPORT;
+
+// Starts a Sunshine session with an optional, already associated USB video
+// channel. Video protocol v1 prefixes each unchanged GameStream video datagram
+// (including any encryption header and FEC) with a 2-byte big-endian payload
+// length. The ANNOUNCE SDP requests x-ml-video.usbStreamVersion:1. The
+// host accepts by returning X-SS-USB-Video-Version: 1 in its RTSP response
+// after associating the USB channel with this streaming session.
+//
+// The caller establishes and owns the channel and must keep context valid until
+// LiStopConnection() or a failed start returns. common-c copies the callbacks.
+// RTSP, audio, control, and input still use the network. Pass NULL for the
+// normal network-only session. Like LiStartConnection(), this is not thread-safe.
+int LiStartConnectionWithVideoTransport(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig,
+    PCONNECTION_LISTENER_CALLBACKS clCallbacks, PDECODER_RENDERER_CALLBACKS drCallbacks,
+    PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags, void* audioContext, int arFlags,
+    const LI_VIDEO_TRANSPORT* videoTransport);
 
 // This function stops streaming. This function is not thread-safe.
 void LiStopConnection(void);
