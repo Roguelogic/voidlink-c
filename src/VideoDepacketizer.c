@@ -241,8 +241,8 @@ void validateDecodeUnitForPlayback(PDECODE_UNIT decodeUnit) {
             LC_ASSERT_VT(firstBuffer->next->next->bufferType == BUFFER_TYPE_PPS);
             LC_ASSERT_VT(firstBuffer->next->next->next != NULL);
         }
-        else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_AV1) {
-            // We don't parse the AV1 bitstream
+        else if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_PRORES | VIDEO_FORMAT_MASK_PYROWAVE)) {
+            // We don't parse AV1, Apple ProRes, or PyroWave bitstreams
             LC_ASSERT_VT(firstBuffer != NULL);
             LC_ASSERT_VT(firstBuffer->bufferType == BUFFER_TYPE_PICDATA);
         }
@@ -1241,6 +1241,88 @@ void queueRtpPacket(PRTPV_QUEUE_ENTRY queueEntryPtr) {
         // processRtpPayload didn't want this packet, so just free it
         free(existingEntry->allocPtr);
     }
+}
+
+void* allocDirectRawVideoFrame(int payloadLength, char** outPayload) {
+    PLENTRY_INTERNAL entry;
+
+    if (payloadLength <= 0 || outPayload == NULL) {
+        return NULL;
+    }
+
+    entry = (PLENTRY_INTERNAL)malloc(sizeof(*entry) + (size_t)payloadLength);
+    if (entry == NULL) {
+        return NULL;
+    }
+
+    entry->entry.next = NULL;
+    entry->entry.data = (char*)(entry + 1);
+    entry->entry.length = payloadLength;
+    entry->entry.bufferType = BUFFER_TYPE_PICDATA;
+    entry->allocPtr = entry;
+    *outPayload = entry->entry.data;
+    return entry;
+}
+
+void freeDirectRawVideoFrame(void* token) {
+    if (token != NULL) {
+        free(token);
+    }
+}
+
+void submitDirectRawVideoFrame(void* token, uint32_t frameIndex, uint32_t rtpTimestamp,
+                               uint64_t presentationTimeUs, uint64_t receiveTimeUs,
+                               uint16_t hostLatencyUs10, bool hdrActive) {
+    PLENTRY_INTERNAL entry = (PLENTRY_INTERNAL)token;
+    QUEUED_DECODE_UNIT qduDS;
+    PQUEUED_DECODE_UNIT qdu;
+
+    if (entry == NULL) {
+        return;
+    }
+
+    if ((VideoCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
+        qdu = (PQUEUED_DECODE_UNIT)malloc(sizeof(*qdu));
+        if (qdu == NULL) {
+            free(entry->allocPtr);
+            return;
+        }
+    }
+    else {
+        qdu = &qduDS;
+    }
+
+    qdu->decodeUnit.bufferList = &entry->entry;
+    qdu->decodeUnit.fullLength = entry->entry.length;
+    qdu->decodeUnit.frameType = FRAME_TYPE_IDR;
+    qdu->decodeUnit.frameNumber = (int)frameIndex;
+    qdu->decodeUnit.frameHostProcessingLatency = hostLatencyUs10;
+    qdu->decodeUnit.receiveTimeUs = receiveTimeUs;
+    qdu->decodeUnit.presentationTimeUs = presentationTimeUs;
+    qdu->decodeUnit.rtpTimestamp = rtpTimestamp;
+    qdu->decodeUnit.enqueueTimeUs = PltGetMicroseconds();
+    qdu->decodeUnit.hdrActive = hdrActive;
+    qdu->decodeUnit.colorspace = (uint8_t)(hdrActive ? COLORSPACE_REC_2020 : StreamConfig.colorSpace);
+
+    notifyKeyFrameReceived();
+
+    if ((VideoCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
+        if (LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry) == LBQ_BOUND_EXCEEDED) {
+            // ProRes frames are all intra-only: flush stale queued frames and keep the newest.
+            freeDecodeUnitList(LbqFlushQueueItems(&decodeUnitQueue));
+            if (LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry) != LBQ_SUCCESS) {
+                free(entry->allocPtr);
+                free(qdu);
+                return;
+            }
+        }
+    }
+    else {
+        validateDecodeUnitForPlayback(&qdu->decodeUnit);
+        LiCompleteVideoFrame(qdu, VideoCallbacks.submitDecodeUnit(&qdu->decodeUnit));
+    }
+
+    connectionReceivedCompleteFrame(frameIndex, false);
 }
 
 int LiGetPendingVideoFrames(void) {

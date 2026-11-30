@@ -1109,7 +1109,72 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             goto Exit;
         }
 
-        if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response.payload, "AV1/90000")) {
+        NegotiatedVideoFormat = 0;
+        if (VideoTransport.read != NULL &&
+            (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PRORES) &&
+            strstr(response.payload, "PRORES/90000")) {
+            if ((serverInfo->serverCodecModeSupport & SCM_PRORES_4444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_4444_HDR)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_4444_HDR;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PRORES_4444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_4444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_4444;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PRORES_422) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_422_HDR)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_422_HDR;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PRORES_422) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_422)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_422;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PRORES_422_LT) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_422_LT_HDR)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_422_LT_HDR;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PRORES_422_LT) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_422_LT)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_422_LT;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PRORES_422_PROXY) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_422_PROXY_HDR)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_422_PROXY_HDR;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PRORES_422_PROXY) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PRORES_422_PROXY)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PRORES_422_PROXY;
+            }
+        }
+
+        if (NegotiatedVideoFormat != 0) {
+            Limelog("Negotiated Apple ProRes over Direct USB (format=0x%x)\n", NegotiatedVideoFormat);
+        }
+        else if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) && strstr(response.payload, "PYROWAVE/90000")) {
+            if ((serverInfo->serverCodecModeSupport & SCM_PYROWAVE_HDR10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PYROWAVE_HDR10_444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE_HDR10_444;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PYROWAVE_HDR10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PYROWAVE_HDR10)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE_HDR10;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PYROWAVE_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PYROWAVE_444)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE_444;
+            }
+            else if ((serverInfo->serverCodecModeSupport & SCM_PYROWAVE) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PYROWAVE)) {
+                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE;
+            }
+
+            if (NegotiatedVideoFormat != 0) {
+                const char* bitstreamAttr = strstr(response.payload, "a=x-ss-pyrowave.bitstream:");
+                if (bitstreamAttr != NULL) {
+                    const char* valueStart = bitstreamAttr + strlen("a=x-ss-pyrowave.bitstream:");
+                    const char* lineEnd = strpbrk(valueStart, "\r\n");
+                    int valueLen = lineEnd != NULL ? (int)(lineEnd - valueStart) : (int)strlen(valueStart);
+                    Limelog("Negotiated PyroWave (format=0x%x, bitstream=%.*s)\n",
+                            NegotiatedVideoFormat, valueLen, valueStart);
+                }
+                else {
+                    Limelog("Negotiated PyroWave (format=0x%x)\n", NegotiatedVideoFormat);
+                }
+            }
+        }
+
+        if (NegotiatedVideoFormat != 0) {
+            // ProRes or PyroWave selected above
+        }
+        else if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response.payload, "AV1/90000")) {
             if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)) {
                 NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH10_444;
             }
@@ -1193,6 +1258,11 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         SunshineMacTrackpadRotateSupported = SunshineMacTrackpadSimulationSupported &&
             parseSdpAttributeToUInt(response.payload, "x-ss-general.macTrackpadRotate", &macTrackpadRotate) &&
             macTrackpadRotate != 0;
+
+        uint32_t macTrackpadScroll;
+        SunshineMacTrackpadScrollSupported =
+            parseSdpAttributeToUInt(response.payload, "x-ss-general.macTrackpadScroll", &macTrackpadScroll) &&
+            macTrackpadScroll != 0;
 
         // Look for the Sunshine encryption flags in the SDP attributes
         if (!parseSdpAttributeToUInt(response.payload, "x-ss-general.encryptionSupported", &EncryptionFeaturesSupported)) {
@@ -1464,9 +1534,12 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         }
 
         if (VideoTransport.read != NULL) {
+            const char* expectedVersion = (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_PRORES | VIDEO_FORMAT_MASK_PYROWAVE))
+                ? USB_VIDEO_TRANSPORT_RAW_VERSION
+                : USB_VIDEO_TRANSPORT_VERSION;
             const char* version = getOptionContent(response.options, USB_VIDEO_TRANSPORT_RTSP_HEADER);
-            if (version == NULL || strcmp(version, USB_VIDEO_TRANSPORT_VERSION) != 0) {
-                Limelog("Host did not accept USB video transport v%s\n", USB_VIDEO_TRANSPORT_VERSION);
+            if (version == NULL || strcmp(version, expectedVersion) != 0) {
+                Limelog("Host did not accept USB video transport v%s\n", expectedVersion);
                 ret = ML_ERROR_VIDEO_TRANSPORT_UNSUPPORTED;
                 freeMessage(&response);
                 goto Exit;

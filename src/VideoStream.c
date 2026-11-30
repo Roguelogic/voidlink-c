@@ -81,6 +81,115 @@ static void VideoPingThreadProc(void* context) {
     }
 }
 
+// Read exactly length bytes from the Direct USB v2 raw video transport.
+// Returns 1 on full read, 0 if thread was interrupted, or a negative ML_ERROR_* code.
+static int readExactUsbBytes(void* dest, int length, uint64_t receiveStartTimeMs, uint64_t* firstByteTimeUs) {
+    int totalRead = 0;
+
+    while (totalRead < length && !PltIsThreadInterrupted(&receiveThread)) {
+        int remaining = length - totalRead;
+        int bytes = VideoTransport.read(VideoTransport.context, (char*)dest + totalRead,
+                                        remaining, UDP_RECV_POLL_TIMEOUT_MS);
+        if (bytes < 0) {
+            return ML_ERROR_VIDEO_TRANSPORT_DISCONNECTED;
+        }
+        if (bytes > remaining) {
+            return ML_ERROR_VIDEO_TRANSPORT_PROTOCOL;
+        }
+        if (bytes == 0) {
+            uint64_t nowMs = PltGetMillis();
+            if (!receivedDataFromPeer) {
+                if (nowMs - receiveStartTimeMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
+                    Limelog("Terminating connection due to lack of USB raw video traffic\n");
+                    return ML_ERROR_NO_VIDEO_TRAFFIC;
+                }
+            }
+#ifndef LC_FUZZING
+            else if (!receivedFullFrame && nowMs - firstDataTimeMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
+                Limelog("Terminating connection due to lack of a successful USB raw video frame\n");
+                return ML_ERROR_NO_VIDEO_FRAME;
+            }
+#endif
+            continue;
+        }
+
+        if (!receivedDataFromPeer) {
+            receivedDataFromPeer = true;
+            firstDataTimeMs = PltGetMillis();
+            Limelog("Received first USB raw video bytes after %d ms\n",
+                    (int)(firstDataTimeMs - receiveStartTimeMs));
+        }
+
+        if (totalRead == 0 && firstByteTimeUs != NULL) {
+            *firstByteTimeUs = PltGetMicroseconds();
+        }
+        totalRead += bytes;
+    }
+
+    return totalRead == length ? 1 : 0;
+}
+
+static void receiveRawUsbVideoLoop(void) {
+    uint64_t receiveStartTimeMs = PltGetMillis();
+
+    while (!PltIsThreadInterrupted(&receiveThread)) {
+        USB_RAW_VIDEO_FRAME_HEADER header;
+        uint64_t receiveTimeUs = 0;
+        int rc = readExactUsbBytes(&header, (int)sizeof(header), receiveStartTimeMs, &receiveTimeUs);
+        if (rc < 0) {
+            Limelog("USB raw video transport failed while reading header: %d\n", rc);
+            ListenerCallbacks.connectionTerminated(rc);
+            return;
+        }
+        if (rc == 0) {
+            return;
+        }
+
+        uint32_t magic = LE32(header.magic);
+        uint32_t payloadLength = LE32(header.payloadLength);
+        if (magic != USB_RAW_VIDEO_FRAME_MAGIC ||
+            payloadLength == 0 ||
+            payloadLength > USB_RAW_VIDEO_MAX_FRAME_BYTES) {
+            Limelog("USB raw video protocol error: magic=0x%08x payloadLength=%u\n",
+                    magic, payloadLength);
+            ListenerCallbacks.connectionTerminated(ML_ERROR_VIDEO_TRANSPORT_PROTOCOL);
+            return;
+        }
+
+        char* payload = NULL;
+        void* frameToken = allocDirectRawVideoFrame((int)payloadLength, &payload);
+        if (frameToken == NULL) {
+            Limelog("USB raw video malloc(%u) failed\n", payloadLength);
+            ListenerCallbacks.connectionTerminated(-1);
+            return;
+        }
+
+        rc = readExactUsbBytes(payload, (int)payloadLength, receiveStartTimeMs, NULL);
+        if (rc < 0) {
+            freeDirectRawVideoFrame(frameToken);
+            Limelog("USB raw video transport failed while reading payload (%u bytes): %d\n",
+                    payloadLength, rc);
+            ListenerCallbacks.connectionTerminated(rc);
+            return;
+        }
+        if (rc == 0) {
+            freeDirectRawVideoFrame(frameToken);
+            return;
+        }
+
+        uint32_t frameIndex = LE32(header.frameIndex);
+        uint32_t rtpTimestamp = LE32(header.rtpTimestamp);
+        uint64_t presentationTimeUs = LE64(header.presentationTimeUs);
+        uint16_t hostLatencyUs10 = LE16(header.hostLatencyUs10);
+        uint16_t flags = LE16(header.flags);
+        bool hdrActive = (flags & USB_RAW_VIDEO_FLAG_HDR) != 0;
+
+        submitDirectRawVideoFrame(frameToken, frameIndex, rtpTimestamp,
+                                  presentationTimeUs, receiveTimeUs,
+                                  hostLatencyUs10, hdrActive);
+    }
+}
+
 // Receive thread proc
 static void VideoReceiveThreadProc(void* context) {
     int err;
@@ -96,6 +205,11 @@ static void VideoReceiveThreadProc(void* context) {
 
     // High priority for video, but less than audio
     PltSetThreadPriority(QOS_CLASS_USER_INITIATED);
+
+    if (useUsbVideo && (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_PRORES | VIDEO_FORMAT_MASK_PYROWAVE))) {
+        receiveRawUsbVideoLoop();
+        return;
+    }
 
     encrypted = !!(EncryptionFeaturesEnabled & SS_ENC_VIDEO);
     decryptedSize = StreamConfig.packetSize + MAX_RTP_HEADER_SIZE;

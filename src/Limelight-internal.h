@@ -53,6 +53,7 @@ extern bool SunshineMacNativeTouchWorkaroundSupported;
 extern bool SunshineApplePencilSideButtonsSupported;
 extern bool SunshineMacTrackpadSimulationSupported;
 extern bool SunshineMacTrackpadRotateSupported;
+extern bool SunshineMacTrackpadScrollSupported;
 
 // Encryption flags shared by Sunshine and Moonlight in RTSP
 #define SS_ENC_CONTROL_V2 0x01
@@ -109,8 +110,26 @@ extern uint32_t EncryptionFeaturesEnabled;
 #define UDP_RECV_POLL_TIMEOUT_MS 100
 
 #define USB_VIDEO_TRANSPORT_VERSION "1"
+#define USB_VIDEO_TRANSPORT_RAW_VERSION "2"
 #define USB_VIDEO_TRANSPORT_SDP_ATTRIBUTE "x-ml-video.usbStreamVersion"
 #define USB_VIDEO_TRANSPORT_RTSP_HEADER "X-SS-USB-Video-Version"
+
+#define USB_RAW_VIDEO_FRAME_MAGIC 0x52465250U // 'PRFR' little-endian
+#define USB_RAW_VIDEO_FLAG_IDR    0x0001U
+#define USB_RAW_VIDEO_FLAG_HDR    0x0002U
+#define USB_RAW_VIDEO_MAX_FRAME_BYTES (16U * 1024U * 1024U)
+
+#pragma pack(push, 1)
+typedef struct _USB_RAW_VIDEO_FRAME_HEADER {
+    uint32_t magic;
+    uint32_t payloadLength;
+    uint32_t frameIndex;
+    uint32_t rtpTimestamp;
+    uint64_t presentationTimeUs;
+    uint16_t hostLatencyUs10;
+    uint16_t flags;
+} USB_RAW_VIDEO_FRAME_HEADER, *PUSB_RAW_VIDEO_FRAME_HEADER;
+#pragma pack(pop)
 
 // At this value or above, we will request high quality audio unless CAPABILITY_SLOW_OPUS_DECODER
 // is set on the audio renderer.
@@ -153,6 +172,11 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo);
 void initializeVideoDepacketizer(int pktSize);
 void destroyVideoDepacketizer(void);
 void queueRtpPacket(PRTPV_QUEUE_ENTRY queueEntry);
+void* allocDirectRawVideoFrame(int payloadLength, char** outPayload);
+void freeDirectRawVideoFrame(void* token);
+void submitDirectRawVideoFrame(void* token, uint32_t frameIndex, uint32_t rtpTimestamp,
+                               uint64_t presentationTimeUs, uint64_t receiveTimeUs,
+                               uint16_t hostLatencyUs10, bool hdrActive);
 void stopVideoDepacketizer(void);
 void requestDecoderRefresh(void);
 void notifyFrameLost(unsigned int frameNumber, bool speculative);

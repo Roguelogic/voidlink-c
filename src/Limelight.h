@@ -249,13 +249,27 @@ typedef struct _DECODE_UNIT {
 #define VIDEO_FORMAT_AV1_MAIN10      0x2000 // AV1 Main 10-bit profile
 #define VIDEO_FORMAT_AV1_HIGH8_444   0x4000 // AV1 High 4:4:4 8-bit profile
 #define VIDEO_FORMAT_AV1_HIGH10_444  0x8000 // AV1 High 4:4:4 10-bit profile
+#define VIDEO_FORMAT_PRORES_422_PROXY     0x00010000 // Apple ProRes 422 Proxy (SDR)
+#define VIDEO_FORMAT_PRORES_422_PROXY_HDR 0x00020000 // Apple ProRes 422 Proxy (10-bit HDR)
+#define VIDEO_FORMAT_PRORES_422_LT        0x00040000 // Apple ProRes 422 LT (SDR)
+#define VIDEO_FORMAT_PRORES_422_LT_HDR    0x00080000 // Apple ProRes 422 LT (10-bit HDR)
+#define VIDEO_FORMAT_PRORES_422           0x00100000 // Apple ProRes 422 (SDR)
+#define VIDEO_FORMAT_PRORES_422_HDR       0x00200000 // Apple ProRes 422 (10-bit HDR)
+#define VIDEO_FORMAT_PRORES_4444          0x00400000 // Apple ProRes 4444 (10-bit 4:4:4 SDR)
+#define VIDEO_FORMAT_PRORES_4444_HDR      0x00800000 // Apple ProRes 4444 (10-bit 4:4:4 HDR)
+#define VIDEO_FORMAT_PYROWAVE             0x01000000 // PyroWave 4:2:0 8-bit
+#define VIDEO_FORMAT_PYROWAVE_HDR10       0x02000000 // PyroWave 4:2:0 10-bit HDR10
+#define VIDEO_FORMAT_PYROWAVE_444         0x04000000 // PyroWave 4:4:4 8-bit
+#define VIDEO_FORMAT_PYROWAVE_HDR10_444   0x08000000 // PyroWave 4:4:4 10-bit HDR10
 
 // Masks for clients to use to match video codecs without profile-specific details.
-#define VIDEO_FORMAT_MASK_H264   0x000F
-#define VIDEO_FORMAT_MASK_H265   0x0F00
-#define VIDEO_FORMAT_MASK_AV1    0xF000
-#define VIDEO_FORMAT_MASK_10BIT  0xAA00
-#define VIDEO_FORMAT_MASK_YUV444 0xCC04
+#define VIDEO_FORMAT_MASK_H264     0x000F
+#define VIDEO_FORMAT_MASK_H265     0x0F00
+#define VIDEO_FORMAT_MASK_AV1      0xF000
+#define VIDEO_FORMAT_MASK_PRORES   0x00FF0000
+#define VIDEO_FORMAT_MASK_PYROWAVE 0x0F000000
+#define VIDEO_FORMAT_MASK_10BIT    0x0AAAAA00
+#define VIDEO_FORMAT_MASK_YUV444   0x0C00CC04
 
 // If set in the renderer capabilities field, this flag will cause audio/video data to
 // be submitted directly from the receive thread. This should only be specified if the
@@ -609,13 +623,23 @@ void LiInitializeConnectionCallbacks(PCONNECTION_LISTENER_CALLBACKS clCallbacks)
 #define SCM_HEVC_REXT10_444 0x00100000 // Sunshine extension
 #define SCM_AV1_HIGH8_444   0x00200000 // Sunshine extension
 #define SCM_AV1_HIGH10_444  0x00400000 // Sunshine extension
+#define SCM_PYROWAVE        0x00800000 // 8-bit 4:2:0 PyroWave extension
+#define SCM_PYROWAVE_444    0x01000000 // 8-bit 4:4:4 PyroWave extension
+#define SCM_PYROWAVE_HDR10  0x02000000 // 10-bit 4:2:0 HDR10 PyroWave extension
+#define SCM_PYROWAVE_HDR10_444 0x04000000 // 10-bit 4:4:4 HDR10 PyroWave extension
+#define SCM_PRORES_422_PROXY 0x08000000 // Vibepollo Direct USB extension
+#define SCM_PRORES_422_LT    0x10000000 // Vibepollo Direct USB extension
+#define SCM_PRORES_422       0x20000000 // Vibepollo Direct USB extension
+#define SCM_PRORES_4444      0x40000000 // Vibepollo Direct USB extension
 
 // SCM masks to identify various codec capabilities
-#define SCM_MASK_H264   (SCM_H264 | SCM_H264_HIGH8_444)
-#define SCM_MASK_HEVC   (SCM_HEVC | SCM_HEVC_MAIN10 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444)
-#define SCM_MASK_AV1    (SCM_AV1_MAIN8 | SCM_AV1_MAIN10 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444)
-#define SCM_MASK_10BIT  (SCM_HEVC_MAIN10 | SCM_HEVC_REXT10_444 | SCM_AV1_MAIN10 | SCM_AV1_HIGH10_444)
-#define SCM_MASK_YUV444 (SCM_H264_HIGH8_444 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444)
+#define SCM_MASK_H264     (SCM_H264 | SCM_H264_HIGH8_444)
+#define SCM_MASK_HEVC     (SCM_HEVC | SCM_HEVC_MAIN10 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444)
+#define SCM_MASK_AV1      (SCM_AV1_MAIN8 | SCM_AV1_MAIN10 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444)
+#define SCM_MASK_PYROWAVE (SCM_PYROWAVE | SCM_PYROWAVE_444 | SCM_PYROWAVE_HDR10 | SCM_PYROWAVE_HDR10_444)
+#define SCM_MASK_PRORES   (SCM_PRORES_422_PROXY | SCM_PRORES_422_LT | SCM_PRORES_422 | SCM_PRORES_4444)
+#define SCM_MASK_10BIT    (SCM_HEVC_MAIN10 | SCM_HEVC_REXT10_444 | SCM_AV1_MAIN10 | SCM_AV1_HIGH10_444 | SCM_PYROWAVE_HDR10 | SCM_PYROWAVE_HDR10_444)
+#define SCM_MASK_YUV444   (SCM_H264_HIGH8_444 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444 | SCM_PYROWAVE_444 | SCM_PYROWAVE_HDR10_444)
 
 typedef struct _SERVER_INFORMATION {
     // Server host name or IP address in text form
@@ -821,6 +845,17 @@ int LiSendTouchpadFrameEvent(uint8_t contactCount, const uint8_t* eventTypes, co
 int LiSendMacMagnifyEvent(uint8_t phase, float amount);
 
 int LiSendMacRotateEvent(uint8_t phase, float degrees);
+
+// Explicit-phase continuous scroll for hosts advertising macTrackpadScroll.
+// For BEGIN/CHANGE, deltaX/deltaY are high-res scroll units (120 == 1 detent)
+// in macOS CGEvent pixel sign (+Y scrolls content down, +X scrolls content right).
+// For END, deltaX/deltaY carry client-measured release velocity in high-res units/sec
+// (0 means no fling velocity). For CANCEL, deltaX/deltaY are 0.
+#define LI_MAC_SCROLL_BEGIN  1
+#define LI_MAC_SCROLL_CHANGE 2
+#define LI_MAC_SCROLL_END    4
+#define LI_MAC_SCROLL_CANCEL 8
+int LiSendMacScrollEvent(uint8_t phase, float deltaX, float deltaY);
 
 // Apple Pencil gestures for hosts advertising applePencilSideButtons.
 // x and y are normalized video coordinates.
@@ -1206,6 +1241,9 @@ bool LiGetHostMacTrackpadSimulation(void);
 
 // Returns whether the host advertised macTrackpadRotate in RTSP DESCRIBE.
 bool LiGetHostMacTrackpadRotate(void);
+
+// Returns whether the host advertised macTrackpadScroll in RTSP DESCRIBE.
+bool LiGetHostMacTrackpadScroll(void);
 
 extern bool appDidEnterBackgroundWithoutPip;
 

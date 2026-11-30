@@ -283,7 +283,10 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, moonlightFeatureFlags);
         err |= addAttributeString(&optionHead, "x-ml-general.featureFlags", payloadStr);
         if (VideoTransport.read != NULL) {
-            err |= addAttributeString(&optionHead, USB_VIDEO_TRANSPORT_SDP_ATTRIBUTE, USB_VIDEO_TRANSPORT_VERSION);
+            const char* usbStreamVersion = (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_PRORES | VIDEO_FORMAT_MASK_PYROWAVE))
+                ? USB_VIDEO_TRANSPORT_RAW_VERSION
+                : USB_VIDEO_TRANSPORT_VERSION;
+            err |= addAttributeString(&optionHead, USB_VIDEO_TRANSPORT_SDP_ATTRIBUTE, usbStreamVersion);
         }
 
         // Sunshine replies with x-ss-general.penBarrelRoll only when it can
@@ -295,15 +298,18 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
             EncryptionFeaturesEnabled |= SS_ENC_CONTROL_V2;
         }
 
-        // If video encryption is supported by the host and desired by the client, use it
-        if ((EncryptionFeaturesSupported & SS_ENC_VIDEO) && (StreamConfig.encryptionFlags & ENCFLG_VIDEO)) {
-            EncryptionFeaturesEnabled |= SS_ENC_VIDEO;
-        }
-        else if ((EncryptionFeaturesRequested & SS_ENC_VIDEO) && !(StreamConfig.encryptionFlags & ENCFLG_VIDEO)) {
-            // If video encryption is explicitly requested by the host but *not* by the client,
-            // we'll encrypt anyway (since we are capable of doing so) and print a warning.
-            Limelog("Enabling video encryption by host request despite client opt-out. Performance may suffer!");
-            EncryptionFeaturesEnabled |= SS_ENC_VIDEO;
+        // Direct USB v2 (ProRes/PyroWave) uses raw intra frames without per-packet video encryption.
+        if (!(VideoTransport.read != NULL && (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_PRORES | VIDEO_FORMAT_MASK_PYROWAVE)))) {
+            // If video encryption is supported by the host and desired by the client, use it
+            if ((EncryptionFeaturesSupported & SS_ENC_VIDEO) && (StreamConfig.encryptionFlags & ENCFLG_VIDEO)) {
+                EncryptionFeaturesEnabled |= SS_ENC_VIDEO;
+            }
+            else if ((EncryptionFeaturesRequested & SS_ENC_VIDEO) && !(StreamConfig.encryptionFlags & ENCFLG_VIDEO)) {
+                // If video encryption is explicitly requested by the host but *not* by the client,
+                // we'll encrypt anyway (since we are capable of doing so) and print a warning.
+                Limelog("Enabling video encryption by host request despite client opt-out. Performance may suffer!");
+                EncryptionFeaturesEnabled |= SS_ENC_VIDEO;
+            }
         }
 
         // If audio encryption is supported by the host and desired by the client, use it
@@ -468,7 +474,25 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
         snprintf(payloadStr, sizeof(payloadStr), "%d", slicesPerFrame);
         err |= addAttributeString(&optionHead, "x-nv-video[0].videoEncoderSlicesPerFrame", payloadStr);
 
-        if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_AV1) {
+        if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PRORES) {
+            const char* proresProfile = "1";
+            if (NegotiatedVideoFormat & (VIDEO_FORMAT_PRORES_422_PROXY | VIDEO_FORMAT_PRORES_422_PROXY_HDR)) {
+                proresProfile = "0";
+            }
+            else if (NegotiatedVideoFormat & (VIDEO_FORMAT_PRORES_422 | VIDEO_FORMAT_PRORES_422_HDR)) {
+                proresProfile = "2";
+            }
+            else if (NegotiatedVideoFormat & (VIDEO_FORMAT_PRORES_4444 | VIDEO_FORMAT_PRORES_4444_HDR)) {
+                proresProfile = "3";
+            }
+            err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", "4");
+            err |= addAttributeString(&optionHead, "x-ss-video[0].proresProfile", proresProfile);
+        }
+        else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
+            err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", "3");
+            err |= addAttributeString(&optionHead, "x-ss-video[0].pyrowaveFeatures", "1");
+        }
+        else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_AV1) {
             err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", "2");
         }
         else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H265) {

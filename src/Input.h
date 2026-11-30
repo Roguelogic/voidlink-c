@@ -191,6 +191,14 @@ typedef struct _SS_MAC_TRACKPAD_GESTURE_PACKET {
     netfloat amount;
 } SS_MAC_TRACKPAD_GESTURE_PACKET;
 
+#define SS_MAC_SCROLL_MAGIC 0x5500000F
+typedef struct _SS_MAC_TRACKPAD_SCROLL_PACKET {
+    NV_INPUT_HEADER header;
+    uint8_t phase;
+    netfloat deltaX;
+    netfloat deltaY;
+} SS_MAC_TRACKPAD_SCROLL_PACKET;
+
 #define SS_PEN_MAGIC 0x55000003
 typedef struct _SS_PEN_PACKET {
     NV_INPUT_HEADER header;

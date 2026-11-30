@@ -172,6 +172,10 @@ bool LiGetHostMacTrackpadRotate(void) {
     return SunshineMacTrackpadRotateSupported;
 }
 
+bool LiGetHostMacTrackpadScroll(void) {
+    return SunshineMacTrackpadScrollSupported;
+}
+
 int LiGetNegotiatedDynamicHdrFormat(void) {
     return NegotiatedDynamicHdrFormat;
 }

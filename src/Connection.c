@@ -44,6 +44,7 @@ bool SunshineMacNativeTouchWorkaroundSupported;
 bool SunshineApplePencilSideButtonsSupported;
 bool SunshineMacTrackpadSimulationSupported;
 bool SunshineMacTrackpadRotateSupported;
+bool SunshineMacTrackpadScrollSupported;
 uint32_t EncryptionFeaturesSupported;
 uint32_t EncryptionFeaturesRequested;
 uint32_t EncryptionFeaturesEnabled;
@@ -242,6 +243,7 @@ int LiStartConnectionWithVideoTransport(PSERVER_INFORMATION serverInfo, PSTREAM_
     SunshineApplePencilSideButtonsSupported = false;
     SunshineMacTrackpadSimulationSupported = false;
     SunshineMacTrackpadRotateSupported = false;
+    SunshineMacTrackpadScrollSupported = false;
 
     if (drCallbacks != NULL && (drCallbacks->capabilities & CAPABILITY_PULL_RENDERER) && drCallbacks->submitDecodeUnit) {
         Limelog("CAPABILITY_PULL_RENDERER cannot be set with a submitDecodeUnit callback\n");

@@ -73,6 +73,7 @@ typedef struct _PACKET_HOLDER {
         SS_TOUCHPAD_FRAME_PACKET touchpadFrame;
         SS_APPLE_PENCIL_SIDE_BUTTON_PACKET applePencilSideButton;
         SS_MAC_TRACKPAD_GESTURE_PACKET macTrackpadGesture;
+        SS_MAC_TRACKPAD_SCROLL_PACKET macTrackpadScroll;
         SS_PEN_PACKET pen;
         SS_PEN_BARREL_ROLL_PACKET penBarrelRoll;
         SS_CONTROLLER_ARRIVAL_PACKET controllerArrival;
@@ -1569,6 +1570,34 @@ int LiSendMacMagnifyEvent(uint8_t phase, float amount) {
 
 int LiSendMacRotateEvent(uint8_t phase, float degrees) {
     return sendMacTrackpadGesture(LiGetHostMacTrackpadRotate(), SS_MAC_ROTATE_MAGIC, phase, degrees);
+}
+
+int LiSendMacScrollEvent(uint8_t phase, float deltaX, float deltaY) {
+    if (!initialized) {
+        return -2;
+    }
+    if (!LiGetHostMacTrackpadScroll()) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    PPACKET_HOLDER holder = allocatePacketHolder(0);
+    if (holder == NULL) {
+        return -1;
+    }
+
+    holder->channelId = CTRL_CHANNEL_MOUSE;
+    holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
+    holder->packet.macTrackpadScroll.header.size = BE32(sizeof(SS_MAC_TRACKPAD_SCROLL_PACKET) - sizeof(uint32_t));
+    holder->packet.macTrackpadScroll.header.magic = LE32(SS_MAC_SCROLL_MAGIC);
+    holder->packet.macTrackpadScroll.phase = phase;
+    floatToNetfloat(deltaX, holder->packet.macTrackpadScroll.deltaX);
+    floatToNetfloat(deltaY, holder->packet.macTrackpadScroll.deltaY);
+
+    const int err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (err != LBQ_SUCCESS) {
+        freePacketHolder(holder);
+    }
+    return err;
 }
 
 int LiSendApplePencilSideButtonEvent(uint8_t eventType, float x, float y) {
