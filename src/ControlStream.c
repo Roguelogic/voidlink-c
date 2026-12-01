@@ -916,33 +916,6 @@ static bool decryptControlMessageToV1(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, 
     return true;
 }
 
-static void enetPacketFreeCb(ENetPacket* packet) {
-    if (packet->userData) {
-        // userData contains a bool that we will set when freed
-        *(volatile bool*)packet->userData = true;
-    }
-}
-
-
-// Must be called with enetMutex held
-static bool isPacketSentWaitingForAck(ENetPacket* packet) {
-    ENetOutgoingCommand* outgoingCommand = NULL;
-    ENetListIterator currentCommand;
-
-    // Look for our packet on the sent commands list
-    for (currentCommand = enet_list_begin(&peer->sentReliableCommands);
-         currentCommand != enet_list_end(&peer->sentReliableCommands);
-         currentCommand = enet_list_next(currentCommand))
-    {
-        outgoingCommand = (ENetOutgoingCommand*)currentCommand;
-        if (outgoingCommand->packet == packet) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
     ENetPacket* enetPacket;
     int err;
@@ -1007,13 +980,6 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
         PltLockMutex(&enetMutex);
     }
 
-    volatile bool packetFreed = false;
-
-    // Set a callback to use to let us know if the packet has been freed.
-    // Freeing can only happen when the packet is acked or send fails.
-    enetPacket->userData = (void*)&packetFreed;
-    enetPacket->freeCallback = enetPacketFreeCb;
-
     // Always use channel 0 for GFE and if the requested channel exceeds
     // the peer's supported channel count.
     if (!IS_SUNSHINE() || channelId >= peer->channelCount) {
@@ -1024,39 +990,11 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
     err = enet_peer_send(peer, channelId, enetPacket);
     bool packetQueued = (err == 0);
 
-    // If there is no more data coming soon, send the packet now
+    // If there is no more data coming soon, flush outgoing packets immediately
+    // without blocking on receive servicing or 1 ms sleep backpressure loops;
+    // ControlRecv handles incoming ACKs, receives, and retransmissions.
     if (!moreData && packetQueued) {
-        err = enet_host_service(client, NULL, 0);
-
-        // Wait until the packet is actually sent to provide backpressure on senders
-        if (flags & ENET_PACKET_FLAG_RELIABLE) {
-            // Don't wait longer than 10 milliseconds to avoid blocking callers for too long
-            for (int i = 0; err >= 0 && i < 10; i++) {
-                // Break on disconnected, acked/freed, or sent (pending ack).
-                if (peer->state != ENET_PEER_STATE_CONNECTED || packetFreed || isPacketSentWaitingForAck(enetPacket)) {
-                    break;
-                }
-
-                // Release the lock before sleeping to allow another thread to send/receive
-                PltUnlockMutex(&enetMutex);
-                PltSleepMs(1);
-                PltLockMutex(&enetMutex);
-
-                // Try to send the packet again
-                err = enet_host_service(client, NULL, 0);
-            }
-
-            if (err >= 0 && peer->state == ENET_PEER_STATE_CONNECTED && !packetFreed && !isPacketSentWaitingForAck(enetPacket)) {
-                Limelog("Control message took over 10 ms to send (net latency: %u ms | packet loss: %f%%)\n",
-                        peer->roundTripTime, peer->packetLoss / (float)ENET_PEER_PACKET_LOSS_SCALE);
-            }
-        }
-    }
-
-    // Remove the free callback now that the packet was sent
-    if (!packetFreed) {
-        enetPacket->userData = NULL;
-        enetPacket->freeCallback = NULL;
+        enet_host_flush(client);
     }
 
     PltUnlockMutex(&enetMutex);
@@ -1420,8 +1358,8 @@ static void controlReceiveThreadFunc(void* context) {
         return;
     }
 
-    // High priority for control packets
-    PltSetThreadPriority(QOS_CLASS_USER_INITIATED);
+    // Interactive priority for control receives (ACKs, RTO updates, control events)
+    PltSetThreadPriority(QOS_CLASS_USER_INTERACTIVE);
 
     while (!PltIsThreadInterrupted(&controlReceiveThread)) {
         ENetEvent event;
@@ -1942,7 +1880,7 @@ static void confirmLongtermReferenceFrame(uint32_t frameIndex) {
 static void referenceFrameControlFunc(void* context) {
     LC_ASSERT(isReferenceFrameInvalidationEnabled());
 
-    PltSetThreadPriority(QOS_CLASS_UTILITY);
+    PltSetThreadPriority(QOS_CLASS_USER_INTERACTIVE);
 
     while (!PltIsThreadInterrupted(&invalidateRefFramesThread)) {
         PQUEUED_REFERENCE_FRAME_CONTROL qfit;
@@ -1984,11 +1922,10 @@ static void referenceFrameControlFunc(void* context) {
 }
 
 static void requestIdrFrameFunc(void* context) {
-    PltSetThreadPriority(QOS_CLASS_UTILITY);
+    PltSetThreadPriority(QOS_CLASS_USER_INTERACTIVE);
 
     while (!PltIsThreadInterrupted(&requestIdrFrameThread)) {
         PltWaitForEvent(&idrFrameRequiredEvent);
-        PltClearEvent(&idrFrameRequiredEvent);
 
         if (stopping) {
             // Bail if we're stopping
@@ -2110,6 +2047,44 @@ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVarianc
     return ret;
 }
 
+static void applyCleanControlSocketQos(ENetSocket sock) {
+#ifndef _WIN32
+    int family = AF_UNSPEC;
+    struct sockaddr_storage sa;
+    socklen_t saLen = sizeof(sa);
+
+    if (getsockname(sock, (struct sockaddr *)&sa, &saLen) == 0) {
+        family = sa.ss_family;
+    }
+#ifdef SO_NET_SERVICE_TYPE
+    {
+        int serviceType = NET_SERVICE_TYPE_VO;
+        setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, (const char *)&serviceType, sizeof(serviceType));
+    }
+#endif
+#ifdef IP_TOS
+    if (family == AF_INET || family == AF_UNSPEC) {
+        // Clear upstream ENet's stray 0x01 L4S ECT(1) bit; keep clean EF DSCP (0xB8).
+        int tos = 46 << 2;
+        setsockopt(sock, IPPROTO_IP, IP_TOS, (const char *)&tos, sizeof(tos));
+    }
+#endif
+#ifdef IPV6_TCLASS
+    if (family == AF_INET6) {
+        int tclass = 46 << 2;
+        setsockopt(sock, IPPROTO_IPV6, IPV6_TCLASS, (const char *)&tclass, sizeof(tclass));
+#ifdef IP_TOS
+        // Dual-stack IPv6 sockets may also carry IPv4-mapped traffic; best-effort only.
+        int tos = 46 << 2;
+        setsockopt(sock, IPPROTO_IP, IP_TOS, (const char *)&tos, sizeof(tos));
+#endif
+    }
+#endif
+#else
+    (void)sock;
+#endif
+}
+
 // Starts the control stream
 int startControlStream(void) {
     int err;
@@ -2147,6 +2122,7 @@ int startControlStream(void) {
         // NB: It is important to do this before connecting because there's logic in the connect
         // retransmission code to detect QoS-intolerant routes and disable QoS marking for those.
         enet_socket_set_option (client->socket, ENET_SOCKOPT_QOS, 1);
+        applyCleanControlSocketQos(client->socket);
 
         // Connect to the host
         peer = enet_host_connect(client, &remoteAddress, CTRL_CHANNEL_COUNT, ControlConnectData);
@@ -2156,6 +2132,9 @@ int startControlStream(void) {
             client = NULL;
             return -1;
         }
+        peer->roundTripTime = 50;
+        peer->lastRoundTripTime = 50;
+        peer->lowestRoundTripTime = 50;
 
         // Wait for the connect to complete
         err = serviceEnetHost(client, &event, CONTROL_STREAM_TIMEOUT_SEC * 1000);

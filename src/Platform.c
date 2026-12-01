@@ -320,7 +320,7 @@ int PltSetThreadPriority(PLT_THREAD_PRIO prio) {
 
 int PltCreateEvent(PLT_EVENT* event) {
 #if defined(LC_WINDOWS)
-    *event = CreateEventEx(NULL, NULL, CREATE_EVENT_MANUAL_RESET, EVENT_ALL_ACCESS);
+    *event = CreateEventEx(NULL, NULL, 0, EVENT_ALL_ACCESS);
     if (!*event) {
         return -1;
     }
@@ -355,8 +355,8 @@ void PltSetEvent(PLT_EVENT* event) {
 #else
     PltLockMutex(&event->mutex);
     event->signalled = true;
-    PltUnlockMutex(&event->mutex);
     PltSignalConditionVariable(&event->cond);
+    PltUnlockMutex(&event->mutex);
 #endif
 }
 
@@ -364,7 +364,9 @@ void PltClearEvent(PLT_EVENT* event) {
 #if defined(LC_WINDOWS)
     ResetEvent(*event);
 #else
+    PltLockMutex(&event->mutex);
     event->signalled = false;
+    PltUnlockMutex(&event->mutex);
 #endif
 }
 
@@ -376,6 +378,9 @@ void PltWaitForEvent(PLT_EVENT* event) {
     while (!event->signalled) {
         PltWaitForConditionVariable(&event->cond, &event->mutex);
     }
+    // Atomically auto-reset under the mutex so a concurrent PltSetEvent()
+    // immediately after wakeup can never be lost by a separate PltClearEvent().
+    event->signalled = false;
     PltUnlockMutex(&event->mutex);
 #endif
 }

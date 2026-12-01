@@ -1178,6 +1178,11 @@ bool LiPeekNextVideoFrame(PDECODE_UNIT* decodeUnit);
 void LiWakeWaitForVideoFrame(void);
 void LiCompleteVideoFrame(VIDEO_FRAME_HANDLE handle, int drStatus);
 
+// Detaches ownership of the sole BUFFER_TYPE_PICDATA allocation inside a DECODE_UNIT
+// so a direct-submit decoder can hand it off without an extra copy. Returns the pointer
+// that must later be released with free(), or NULL if the unit is ineligible.
+void* LiDetachSingleBufferAllocation(PDECODE_UNIT decodeUnit, unsigned char** outData, int* outLength);
+
 // This function returns the last reported HDR mode from the host PC.
 // See ConnListenerSetHdrMode() for more details.
 bool LiGetCurrentHostDisplayHdrMode(void);

@@ -384,8 +384,8 @@ static void inputSendThreadProc(void* context) {
         else if (holder->packet.header.magic == relMouseMagicLE) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+            // Skip artificial batching sleep on USB or Sunshine hosts while still coalescing queued deltas
+            if (VideoTransport.read == NULL && !IS_SUNSHINE() && now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
                 flushInputOnControlStream();
                 PltSleepMs((int)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
@@ -455,8 +455,8 @@ static void inputSendThreadProc(void* context) {
         else if (holder->packet.header.magic == LE32(MOUSE_MOVE_ABS_MAGIC)) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+            // Skip artificial batching sleep on USB or Sunshine hosts while still coalescing latest coords
+            if (VideoTransport.read == NULL && !IS_SUNSHINE() && now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
                 flushInputOnControlStream();
                 PltSleepMs((int)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
@@ -489,8 +489,8 @@ static void inputSendThreadProc(void* context) {
                  TOUCH_EVENT_IS_BATCHABLE(holder->packet.pen.eventType)) {
             uint64_t now = PltGetMillis();
 
-            // Delay for batching if required
-            if (now < lastPenPacketTime + PEN_BATCHING_INTERVAL_MS) {
+            // Skip artificial batching sleep on USB or Sunshine hosts while still draining queued moves
+            if (VideoTransport.read == NULL && !IS_SUNSHINE() && now < lastPenPacketTime + PEN_BATCHING_INTERVAL_MS) {
                 flushInputOnControlStream();
                 PltSleepMs((int)(lastPenPacketTime + PEN_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
@@ -527,6 +527,30 @@ static void inputSendThreadProc(void* context) {
             }
 
             lastPenPacketTime = now;
+        }
+        // If it's a touch move/hover packet, drain consecutive stale queued updates for the same pointer
+        else if (holder->packet.header.magic == LE32(SS_TOUCH_MAGIC) &&
+                 TOUCH_EVENT_IS_BATCHABLE(holder->packet.touch.eventType)) {
+            for (;;) {
+                PPACKET_HOLDER touchBatchHolder;
+
+                if (LbqPeekQueueElement(&packetQueue, (void**)&touchBatchHolder) != LBQ_SUCCESS) {
+                    break;
+                }
+
+                if (touchBatchHolder->packet.header.magic != LE32(SS_TOUCH_MAGIC) ||
+                    touchBatchHolder->packet.touch.pointerId != holder->packet.touch.pointerId ||
+                    touchBatchHolder->packet.touch.eventType != holder->packet.touch.eventType) {
+                    break;
+                }
+
+                if (LbqPollQueueElement(&packetQueue, (void**)&touchBatchHolder) != LBQ_SUCCESS) {
+                    break;
+                }
+
+                freePacketHolder(holder);
+                holder = touchBatchHolder;
+            }
         }
         // If it's a motion packet, only send the latest for each sensor type
         else if (holder->packet.header.magic == LE32(SS_CONTROLLER_MOTION_MAGIC)) {
@@ -579,8 +603,10 @@ static void inputSendThreadProc(void* context) {
                 PltSleepMs(10);
             }
 
-            // Finally, sleep an additional 50 ms to allow the events to be processed by Windows
-            PltSleepMs(50);
+            // Finally, sleep an additional 50 ms to allow the events to be processed by Windows GFE
+            if (!IS_SUNSHINE()) {
+                PltSleepMs(50);
+            }
 
             // We send each Unicode code point individually. This way we can always ensure they will
             // never straddle a packet boundary (which will cause a parsing error on the host).

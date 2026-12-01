@@ -180,6 +180,7 @@ void submitDirectRawVideoFrame(void* token, uint32_t frameIndex, uint32_t rtpTim
 void stopVideoDepacketizer(void);
 void requestDecoderRefresh(void);
 void notifyFrameLost(unsigned int frameNumber, bool speculative);
+void checkDeferredIdrRequest(bool lossConfirmed);
 
 void initializeVideoStream(void);
 void destroyVideoStream(void);

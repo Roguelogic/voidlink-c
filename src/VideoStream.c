@@ -26,6 +26,10 @@ static bool receivedFullFrame;
 // the RTP queue will wait for missing/reordered packets.
 #define RTP_QUEUE_DELAY 10
 
+// Short UDP receive timeout so the idle/tail stall watchdog wakes promptly
+// when a static desktop frame loses tail packets and no further packets arrive.
+#define VIDEO_RECV_POLL_TIMEOUT_MS 25
+
 // Desired number of video packets for the socket receive buffer.
 // Local connections use 4096 packets (~4.5 MB) to absorb WiFi jitter.
 // Remote connections use 8192 packets (~9 MB) for higher RTT and jitter.
@@ -203,8 +207,8 @@ static void VideoReceiveThreadProc(void* context) {
     bool useUsbVideo = VideoTransport.read != NULL;
     VIDEO_STREAM_FRAMING framing = { 0 };
 
-    // High priority for video, but less than audio
-    PltSetThreadPriority(QOS_CLASS_USER_INITIATED);
+    // Interactive priority for video receive path
+    PltSetThreadPriority(QOS_CLASS_USER_INTERACTIVE);
 
     if (useUsbVideo && (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_PRORES | VIDEO_FORMAT_MASK_PYROWAVE))) {
         receiveRawUsbVideoLoop();
@@ -218,7 +222,7 @@ static void VideoReceiveThreadProc(void* context) {
     bufferSize = decryptedSize + sizeof(RTPV_QUEUE_ENTRY);
     buffer = NULL;
 
-    if (!useUsbVideo && setNonFatalRecvTimeoutMs(rtpSocket, UDP_RECV_POLL_TIMEOUT_MS) < 0) {
+    if (!useUsbVideo && setNonFatalRecvTimeoutMs(rtpSocket, VIDEO_RECV_POLL_TIMEOUT_MS) < 0) {
         // SO_RCVTIMEO failed, so use select() to wait
         useSelect = true;
     }
@@ -237,7 +241,7 @@ static void VideoReceiveThreadProc(void* context) {
     }
 
     waitingForVideoMs = 0;
-    uint64_t receiveStartTimeMs = useUsbVideo ? PltGetMillis() : 0;
+    uint64_t receiveStartTimeMs = PltGetMillis();
     while (!PltIsThreadInterrupted(&receiveThread)) {
         PRTP_PACKET packet;
 
@@ -255,6 +259,18 @@ static void VideoReceiveThreadProc(void* context) {
             err = readFramedVideoPacket(&framing, &VideoTransport, receiveBuffer, minSize,
                                         receiveSize, UDP_RECV_POLL_TIMEOUT_MS);
         }
+        else if (RtpvNeedsShortPoll(&rtpQueue)) {
+            // Either a lookahead frame (N+1) is buffered behind incomplete frame N,
+            // or head frame N has an unrecoverable hole awaiting the brief speculative
+            // reorder grace window. Poll briefly so timers expire promptly.
+            struct pollfd pfd;
+            pfd.fd = rtpSocket;
+            pfd.events = POLLIN;
+            err = pollSockets(&pfd, 1, 2);
+            if (err > 0) {
+                err = recvUdpSocket(rtpSocket, receiveBuffer, receiveSize, useSelect);
+            }
+        }
         else {
             err = recvUdpSocket(rtpSocket, receiveBuffer, receiveSize, useSelect);
         }
@@ -270,15 +286,14 @@ static void VideoReceiveThreadProc(void* context) {
             break;
         }
         else if (err == 0) {
+            // Flush any incomplete frame that exceeded the cross-frame grace window
+            // or idle/tail stall watchdog threshold so IDR recovery starts promptly.
+            RtpvCheckStallTimeout(&rtpQueue);
+
             if (!receivedDataFromPeer) {
                 // If we wait many seconds without ever receiving a video packet,
                 // assume something is broken and terminate the connection.
-                if (useUsbVideo) {
-                    waitingForVideoMs = (int)(PltGetMillis() - receiveStartTimeMs);
-                }
-                else {
-                    waitingForVideoMs += UDP_RECV_POLL_TIMEOUT_MS;
-                }
+                waitingForVideoMs = (int)(PltGetMillis() - receiveStartTimeMs);
                 if (waitingForVideoMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
                     Limelog("Terminating connection due to lack of video traffic\n");
                     ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_TRAFFIC);
@@ -300,9 +315,7 @@ static void VideoReceiveThreadProc(void* context) {
 
         if (!receivedDataFromPeer) {
             receivedDataFromPeer = true;
-            if (useUsbVideo) {
-                waitingForVideoMs = (int)(PltGetMillis() - receiveStartTimeMs);
-            }
+            waitingForVideoMs = (int)(PltGetMillis() - receiveStartTimeMs);
             Limelog("Received first video packet after %d ms\n", waitingForVideoMs);
 
             firstDataTimeMs = PltGetMillis();
@@ -393,8 +406,8 @@ void notifyKeyFrameReceived(void) {
 
 // Decoder thread proc
 static void VideoDecoderThreadProc(void* context) {
-    // High priority for video, but less than audio
-    PltSetThreadPriority(QOS_CLASS_USER_INITIATED);
+    // Interactive priority for video receive path
+    PltSetThreadPriority(QOS_CLASS_USER_INTERACTIVE);
 
     while (!PltIsThreadInterrupted(&decoderThread)) {
         VIDEO_FRAME_HANDLE frameHandle;

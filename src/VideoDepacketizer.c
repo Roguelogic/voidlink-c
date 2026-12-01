@@ -24,6 +24,14 @@ static uint64_t firstPacketPresentationTime;
 static uint32_t firstPacketRtpTimestamp;
 static bool dropStatePending;
 static bool idrFrameProcessed;
+static uint64_t lastIdrRequestTimeUs;
+static bool deferredIdrConfirmed;
+
+// Rate-limit immediate IDR requests on non-RFI frame loss so burst loss doesn't spam IDRs
+#define IMMEDIATE_IDR_MIN_COOLDOWN_LOCAL_US  50000   // 50 ms on LAN/Wi-Fi
+#define IMMEDIATE_IDR_MAX_COOLDOWN_LOCAL_US  250000  // 250 ms cap on LAN/Wi-Fi
+#define IMMEDIATE_IDR_MIN_COOLDOWN_REMOTE_US 250000  // 250 ms on WAN
+#define IMMEDIATE_IDR_MAX_COOLDOWN_REMOTE_US 1000000 // 1 s cap on WAN
 
 #define DR_CLEANUP -1000
 
@@ -78,7 +86,57 @@ void initializeVideoDepacketizer(int pktSize) {
     lastPacketPayloadLength = 0;
     dropStatePending = false;
     idrFrameProcessed = false;
+    lastIdrRequestTimeUs = 0;
+    deferredIdrConfirmed = false;
     strictIdrFrameWait = !isReferenceFrameInvalidationEnabled();
+}
+
+static uint64_t getImmediateIdrCooldownUs(void) {
+    uint64_t minUs = (StreamConfig.streamingRemotely == STREAM_CFG_REMOTE)
+        ? IMMEDIATE_IDR_MIN_COOLDOWN_REMOTE_US
+        : IMMEDIATE_IDR_MIN_COOLDOWN_LOCAL_US;
+    uint64_t maxUs = (StreamConfig.streamingRemotely == STREAM_CFG_REMOTE)
+        ? IMMEDIATE_IDR_MAX_COOLDOWN_REMOTE_US
+        : IMMEDIATE_IDR_MAX_COOLDOWN_LOCAL_US;
+    uint32_t rttMs = 0;
+    uint32_t rttVarMs = 0;
+    uint64_t cooldownUs = minUs;
+
+    if (LiGetEstimatedRttInfo(&rttMs, &rttVarMs) && rttMs > 0) {
+        uint64_t rttScaledUs = (uint64_t)rttMs * 2000;
+        if (rttScaledUs > cooldownUs) {
+            cooldownUs = rttScaledUs;
+        }
+    }
+
+    if (cooldownUs > maxUs) {
+        cooldownUs = maxUs;
+    }
+
+    return cooldownUs;
+}
+
+static void requestIdrFrameNow(void) {
+    uint64_t nowUs = PltGetMicroseconds();
+    lastIdrRequestTimeUs = nowUs != 0 ? nowUs : 1;
+    waitingForNextSuccessfulFrame = false;
+    deferredIdrConfirmed = false;
+    LiRequestIdrFrame();
+}
+
+static bool tryRequestRateLimitedIdrFrame(void) {
+    uint64_t nowUs = PltGetMicroseconds();
+    if (nowUs == 0) {
+        nowUs = 1;
+    }
+    uint64_t cooldownUs = getImmediateIdrCooldownUs();
+    if (lastIdrRequestTimeUs == 0 ||
+        (nowUs >= lastIdrRequestTimeUs && nowUs - lastIdrRequestTimeUs >= cooldownUs)) {
+        lastIdrRequestTimeUs = nowUs;
+        LiRequestIdrFrame();
+        return true;
+    }
+    return false;
 }
 
 // Free the NAL chain
@@ -125,7 +183,7 @@ static void dropFrameState(void) {
 
         // Request an IDR frame
         waitingForIdrFrame = true;
-        LiRequestIdrFrame();
+        requestIdrFrameNow();
     }
 
     cleanupFrameState();
@@ -548,6 +606,7 @@ static void reassembleFrame(int frameNumber, bool frameIsLTR) {
             // Invoke the key frame callback if needed
             if (nalChainHead->bufferType != BUFFER_TYPE_PICDATA || qdu->decodeUnit.frameType == FRAME_TYPE_IDR) {
                 qdu->decodeUnit.frameType = FRAME_TYPE_IDR;
+                lastIdrRequestTimeUs = 0;
                 notifyKeyFrameReceived();
             }
             else {
@@ -576,7 +635,7 @@ static void reassembleFrame(int frameNumber, bool frameIsLTR) {
                     freeDecodeUnitList(LbqFlushQueueItems(&decodeUnitQueue));
 
                     // Request an IDR frame to recover
-                    LiRequestIdrFrame();
+                    requestIdrFrameNow();
                     return;
                 }
             }
@@ -732,6 +791,7 @@ static void processAvcHevcRtpPayloadSlow(PBUFFER_DESC currentPos, PLENTRY_INTERN
 
             // Cancel any pending IDR frame request
             waitingForNextSuccessfulFrame = false;
+            deferredIdrConfirmed = false;
 
             // Use the cached LENTRY for this NALU since it will be
             // the bulk of the data in this packet.
@@ -777,7 +837,7 @@ void requestDecoderRefresh(void) {
     dropStatePending = true;
 
     // Request the IDR frame
-    LiRequestIdrFrame();
+    requestIdrFrameNow();
 }
 
 // Return 1 if packet is the first one in the frame
@@ -838,7 +898,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
         nextFrameNumber = frameIndex + 1;
         dropFrameState();
         if (waitingForIdrFrame) {
-            LiRequestIdrFrame();
+            requestIdrFrameNow();
         }
         else {
             connectionDetectedFrameLoss(startFrameNumber, frameIndex);
@@ -913,6 +973,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
                 if (!(NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265))) {
                     waitingForIdrFrame = false;
                     waitingForNextSuccessfulFrame = false;
+                    deferredIdrConfirmed = false;
                     frameType = FRAME_TYPE_IDR;
                 }
                 // Fall-through
@@ -924,6 +985,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
                             currentPos.data[currentPos.offset + 3] == 5 ? "P" : "I");
                     waitingForRefInvalFrame = false;
                     waitingForNextSuccessfulFrame = false;
+                    deferredIdrConfirmed = false;
                 }
                 break;
             case 104: // Sunshine hardcoded header
@@ -940,6 +1002,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
                 connectionDetectedFrameLoss(startFrameNumber, frameIndex - 1);
                 waitingForRefInvalFrame = false;
                 waitingForNextSuccessfulFrame = false;
+                deferredIdrConfirmed = false;
             }
         }
 
@@ -1106,7 +1169,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
                 nextFrameNumber = frameIndex + 1;
                 dropFrameState();
                 if (waitingForIdrFrame) {
-                    LiRequestIdrFrame();
+                    requestIdrFrameNow();
                 }
                 else {
                     connectionDetectedFrameLoss(startFrameNumber, frameIndex);
@@ -1132,11 +1195,17 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
             if (waitingForIdrFrame) {
                 Limelog("Waiting for IDR frame\n");
 
-                // We wait for the first fully received frame after a loss to approximate
-                // detection of the recovery of the network. Requesting an IDR frame while
-                // the network is unstable will just contribute to congestion collapse.
+                // We wait for the first fully received frame after a loss (or after an
+                // immediate IDR request was rate-limited) to ensure recovery completes
+                // without spamming IDRs during burst loss.
                 if (waitingForNextSuccessfulFrame) {
-                    LiRequestIdrFrame();
+                    if (tryRequestRateLimitedIdrFrame()) {
+                        waitingForNextSuccessfulFrame = false;
+                        deferredIdrConfirmed = false;
+                    }
+                    else {
+                        deferredIdrConfirmed = true;
+                    }
                 }
             }
             else {
@@ -1144,9 +1213,10 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
                 // and update the reference frame invalidation window.
                 Limelog("Waiting for RFI frame\n");
                 connectionDetectedFrameLoss(startFrameNumber, frameIndex);
+                waitingForNextSuccessfulFrame = false;
+                deferredIdrConfirmed = false;
             }
 
-            waitingForNextSuccessfulFrame = false;
             dropFrameState();
             return;
         }
@@ -1180,7 +1250,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
 // Called by the video RTP FEC queue to notify us of a lost frame
 // if it determines the frame to be unrecoverable. This lets us
 // avoid having to wait until the next received frame to determine
-// that we lost a frame and submit an RFI request.
+// that we lost a frame and submit an RFI or rate-limited IDR request.
 void notifyFrameLost(unsigned int frameNumber, bool speculative) {
     // We may not invalidate frames that we've already received
     LC_ASSERT(frameNumber >= startFrameNumber);
@@ -1204,6 +1274,54 @@ void notifyFrameLost(unsigned int frameNumber, bool speculative) {
 
         // Notify the host that we lost this one
         connectionDetectedFrameLoss(startFrameNumber, frameNumber);
+    }
+    else {
+        // RFI is disabled (or we still need an IDR). Advance nextFrameNumber past
+        // the lost frame so we don't trigger a duplicate IDR request when frame N+1 arrives.
+        if (isBefore32(nextFrameNumber, frameNumber + 1)) {
+            nextFrameNumber = frameNumber + 1;
+        }
+
+        // On LAN/Wi-Fi (and on confirmed non-speculative loss/stall over WAN), immediately
+        // issue a rate-limited IDR request instead of waiting to reassemble and discard
+        // frame N+1 (or stalling indefinitely on a static desktop).
+        if (StreamConfig.streamingRemotely != STREAM_CFG_REMOTE || !speculative) {
+            if (tryRequestRateLimitedIdrFrame()) {
+                waitingForNextSuccessfulFrame = false;
+                deferredIdrConfirmed = false;
+                Limelog("Sending immediate IDR request for %s loss of frame %u\n",
+                        speculative ? "predicted" : "unrecoverable", frameNumber);
+            }
+            else {
+                // Rate-limited during burst loss: retry once cooldown elapses on the
+                // next complete frame or idle watchdog timeout if no IDR arrived.
+                waitingForNextSuccessfulFrame = true;
+                deferredIdrConfirmed = true;
+            }
+        }
+        else {
+            // On WAN, defer speculative IDR until loss is confirmed by stall/drop
+            // or frame N+1 arrives.
+            waitingForNextSuccessfulFrame = true;
+            deferredIdrConfirmed = false;
+        }
+    }
+}
+
+void checkDeferredIdrRequest(bool lossConfirmed) {
+    if (!waitingForIdrFrame || !waitingForNextSuccessfulFrame) {
+        deferredIdrConfirmed = false;
+        return;
+    }
+
+    if (lossConfirmed) {
+        deferredIdrConfirmed = true;
+    }
+
+    if (deferredIdrConfirmed && tryRequestRateLimitedIdrFrame()) {
+        waitingForNextSuccessfulFrame = false;
+        deferredIdrConfirmed = false;
+        Limelog("Sending deferred IDR request after confirmed loss/cooldown\n");
     }
 }
 
@@ -1323,6 +1441,32 @@ void submitDirectRawVideoFrame(void* token, uint32_t frameIndex, uint32_t rtpTim
     }
 
     connectionReceivedCompleteFrame(frameIndex, false);
+}
+
+void* LiDetachSingleBufferAllocation(PDECODE_UNIT decodeUnit, unsigned char** outData, int* outLength) {
+    PLENTRY_INTERNAL entry;
+    void* allocPtr;
+
+    if (decodeUnit == NULL || outData == NULL || outLength == NULL) {
+        return NULL;
+    }
+
+    if (decodeUnit->bufferList == NULL ||
+        decodeUnit->bufferList->next != NULL ||
+        decodeUnit->bufferList->bufferType != BUFFER_TYPE_PICDATA) {
+        return NULL;
+    }
+
+    entry = (PLENTRY_INTERNAL)decodeUnit->bufferList;
+    allocPtr = entry->allocPtr;
+    if (allocPtr == NULL) {
+        return NULL;
+    }
+
+    *outData = (unsigned char*)entry->entry.data;
+    *outLength = entry->entry.length;
+    decodeUnit->bufferList = NULL;
+    return allocPtr;
 }
 
 int LiGetPendingVideoFrames(void) {
