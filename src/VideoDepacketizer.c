@@ -26,6 +26,8 @@ static bool dropStatePending;
 static bool idrFrameProcessed;
 static uint64_t lastIdrRequestTimeUs;
 static bool deferredIdrConfirmed;
+static uint16_t framePyrowaveCriticalPackets;
+static bool frameHasLostPackets;
 
 // Rate-limit immediate IDR requests on non-RFI frame loss so burst loss doesn't spam IDRs
 #define IMMEDIATE_IDR_MIN_COOLDOWN_LOCAL_US  50000   // 50 ms on LAN/Wi-Fi
@@ -88,6 +90,8 @@ void initializeVideoDepacketizer(int pktSize) {
     idrFrameProcessed = false;
     lastIdrRequestTimeUs = 0;
     deferredIdrConfirmed = false;
+    framePyrowaveCriticalPackets = 0;
+    frameHasLostPackets = false;
     strictIdrFrameWait = !isReferenceFrameInvalidationEnabled();
 }
 
@@ -152,6 +156,8 @@ static void cleanupFrameState(void) {
     nalChainTail = NULL;
 
     nalChainDataLength = 0;
+    framePyrowaveCriticalPackets = 0;
+    frameHasLostPackets = false;
 }
 
 // Cleanup frame state and set that we're waiting for an IDR Frame
@@ -299,10 +305,15 @@ void validateDecodeUnitForPlayback(PDECODE_UNIT decodeUnit) {
             LC_ASSERT_VT(firstBuffer->next->next->bufferType == BUFFER_TYPE_PPS);
             LC_ASSERT_VT(firstBuffer->next->next->next != NULL);
         }
-        else if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_PRORES | VIDEO_FORMAT_MASK_PYROWAVE)) {
-            // We don't parse AV1, Apple ProRes, or PyroWave bitstreams
+        else if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_PRORES)) {
+            // We don't parse AV1 or Apple ProRes bitstreams
             LC_ASSERT_VT(firstBuffer != NULL);
             LC_ASSERT_VT(firstBuffer->bufferType == BUFFER_TYPE_PICDATA);
+        }
+        else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
+            LC_ASSERT_VT(firstBuffer != NULL);
+            LC_ASSERT_VT(firstBuffer->bufferType == BUFFER_TYPE_PICDATA ||
+                         firstBuffer->bufferType == BUFFER_TYPE_RECORD_START);
         }
         else {
             LC_ASSERT(false);
@@ -602,9 +613,13 @@ static void reassembleFrame(int frameNumber, bool frameIsLTR) {
             // If we start sending this state in the frame header, we can make it 100% accurate.
             qdu->decodeUnit.hdrActive = LiGetCurrentHostDisplayHdrMode();
             qdu->decodeUnit.colorspace = (uint8_t)(qdu->decodeUnit.hdrActive ? COLORSPACE_REC_2020 : StreamConfig.colorSpace);
+            qdu->decodeUnit.pyrowaveCriticalPackets = (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) ? framePyrowaveCriticalPackets : 0;
 
             // Invoke the key frame callback if needed
-            if (nalChainHead->bufferType != BUFFER_TYPE_PICDATA || qdu->decodeUnit.frameType == FRAME_TYPE_IDR) {
+            if ((nalChainHead->bufferType != BUFFER_TYPE_PICDATA &&
+                 nalChainHead->bufferType != BUFFER_TYPE_RECORD_START &&
+                 nalChainHead->bufferType != BUFFER_TYPE_LOST) ||
+                qdu->decodeUnit.frameType == FRAME_TYPE_IDR) {
                 qdu->decodeUnit.frameType = FRAME_TYPE_IDR;
                 lastIdrRequestTimeUs = 0;
                 notifyKeyFrameReceived();
@@ -891,8 +906,11 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
     // The FEC queue can sometimes recover corrupt frames (see comments in RtpFecQueue).
     // It almost always detects them before they get to us, but in case it doesn't
     // the streamPacketIndex not matching correctly should find nearly all of the rest.
+    bool allowLostGap = (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0 &&
+                        frameHasLostPackets &&
+                        frameIndex == nextFrameNumber;
     if (isBefore24(streamPacketIndex, U24(lastPacketInStream + 1)) ||
-            (!(flags & FLAG_SOF) && streamPacketIndex != U24(lastPacketInStream + 1))) {
+            (!(flags & FLAG_SOF) && !allowLostGap && streamPacketIndex != U24(lastPacketInStream + 1))) {
         Limelog("Depacketizer detected corrupt frame: %d", frameIndex);
         decodingFrame = false;
         nextFrameNumber = frameIndex + 1;
@@ -937,6 +955,8 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
         // We're now decoding a frame
         decodingFrame = true;
         frameType = FRAME_TYPE_PFRAME;
+        frameHasLostPackets = false;
+        framePyrowaveCriticalPackets = 0;
         firstPacketReceiveTimeUs = receiveTimeUs;
 
         // Some versions of Sunshine don't send a valid PTS, so we will
@@ -1021,6 +1041,13 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
             BYTE_BUFFER bb;
             BbInitializeWrappedBuffer(&bb, currentPos.data, currentPos.offset + 4, 2, BYTE_ORDER_LITTLE);
             BbGet16(&bb, &lastPacketPayloadLength);
+        }
+
+        if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) && IS_SUNSHINE() &&
+            currentPos.length >= 8 && currentPos.data[currentPos.offset] == 0x01) {
+            BYTE_BUFFER bb;
+            BbInitializeWrappedBuffer(&bb, currentPos.data, currentPos.offset + 6, 2, BYTE_ORDER_LITTLE);
+            BbGet16(&bb, &framePyrowaveCriticalPackets);
         }
 
         if (APP_VERSION_AT_LEAST(7, 1, 450)) {
@@ -1181,6 +1208,11 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
 
         // Other codecs are just passed through as is.
         queueFragment(existingEntry, currentPos.data, currentPos.offset, currentPos.length);
+        if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) &&
+            (extraFlags & NV_VIDEO_PACKET_EXTRA_FLAG_RECORD_START) &&
+            nalChainTail != NULL) {
+            nalChainTail->bufferType = BUFFER_TYPE_RECORD_START;
+        }
     }
 
     if (lastPacket) {
@@ -1361,6 +1393,57 @@ void queueRtpPacket(PRTPV_QUEUE_ENTRY queueEntryPtr) {
     }
 }
 
+void queueLostRtpPacket(uint32_t frameNumber, uint8_t blockIndex, uint8_t lastBlockNumber, bool isLastPacket, int payloadLength) {
+    (void)blockIndex;
+    (void)lastBlockNumber;
+    if (!(NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) || !decodingFrame || frameNumber != nextFrameNumber) {
+        return;
+    }
+
+    frameHasLostPackets = true;
+
+    PLENTRY_INTERNAL entry = (PLENTRY_INTERNAL)calloc(1, sizeof(*entry));
+    if (entry != NULL) {
+        entry->entry.next = NULL;
+        entry->entry.data = NULL;
+        entry->entry.length = payloadLength > 0 ? payloadLength : 0;
+        entry->entry.bufferType = BUFFER_TYPE_LOST;
+        entry->allocPtr = entry;
+
+        if (nalChainTail == NULL) {
+            LC_ASSERT(nalChainHead == NULL);
+            nalChainHead = nalChainTail = (PLENTRY)entry;
+        }
+        else {
+            LC_ASSERT(nalChainHead != NULL);
+            nalChainTail->next = (PLENTRY)entry;
+            nalChainTail = nalChainTail->next;
+        }
+    }
+
+    if (isLastPacket) {
+        decodingFrame = false;
+        nextFrameNumber = frameNumber + 1;
+
+        if (waitingForIdrFrame || waitingForRefInvalFrame) {
+            dropFrameState();
+            return;
+        }
+
+        if (dropStatePending) {
+            if (nalChainHead && frameType == FRAME_TYPE_IDR) {
+                dropStatePending = false;
+            }
+            else {
+                dropFrameState();
+                return;
+            }
+        }
+
+        reassembleFrame(frameNumber, false);
+    }
+}
+
 void* allocDirectRawVideoFrame(int payloadLength, char** outPayload) {
     PLENTRY_INTERNAL entry;
 
@@ -1380,6 +1463,44 @@ void* allocDirectRawVideoFrame(int payloadLength, char** outPayload) {
     entry->allocPtr = entry;
     *outPayload = entry->entry.data;
     return entry;
+}
+
+void* acquireReusableDirectRawVideoFrame(void** scratchBuf, size_t* scratchCap, int payloadLength, char** outPayload) {
+    PLENTRY_INTERNAL entry;
+    size_t needed;
+
+    if (scratchBuf == NULL || scratchCap == NULL || payloadLength <= 0 || outPayload == NULL) {
+        return NULL;
+    }
+
+    if ((size_t)payloadLength > SIZE_MAX - sizeof(*entry)) {
+        return NULL;
+    }
+    needed = sizeof(*entry) + (size_t)payloadLength;
+    if (needed > *scratchCap) {
+        void* resized = realloc(*scratchBuf, needed);
+        if (resized == NULL) {
+            return NULL;
+        }
+        *scratchBuf = resized;
+        *scratchCap = needed;
+    }
+
+    entry = (PLENTRY_INTERNAL)*scratchBuf;
+    entry->entry.next = NULL;
+    entry->entry.data = (char*)(entry + 1);
+    entry->entry.length = payloadLength;
+    entry->entry.bufferType = BUFFER_TYPE_PICDATA;
+    // Borrowed synchronous-submit buffer: LiCompleteVideoFrame frees allocPtr (NULL -> no-op).
+    entry->allocPtr = NULL;
+    *outPayload = entry->entry.data;
+    return entry;
+}
+
+void releaseReusableDirectRawVideoFrame(void* scratchBuf) {
+    if (scratchBuf != NULL) {
+        free(scratchBuf);
+    }
 }
 
 void freeDirectRawVideoFrame(void* token) {
@@ -1421,6 +1542,7 @@ void submitDirectRawVideoFrame(void* token, uint32_t frameIndex, uint32_t rtpTim
     qdu->decodeUnit.enqueueTimeUs = PltGetMicroseconds();
     qdu->decodeUnit.hdrActive = hdrActive;
     qdu->decodeUnit.colorspace = (uint8_t)(hdrActive ? COLORSPACE_REC_2020 : StreamConfig.colorSpace);
+    qdu->decodeUnit.pyrowaveCriticalPackets = 0;
 
     notifyKeyFrameReceived();
 

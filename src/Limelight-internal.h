@@ -172,7 +172,10 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo);
 void initializeVideoDepacketizer(int pktSize);
 void destroyVideoDepacketizer(void);
 void queueRtpPacket(PRTPV_QUEUE_ENTRY queueEntry);
+void queueLostRtpPacket(uint32_t frameNumber, uint8_t blockIndex, uint8_t lastBlockNumber, bool isLastPacket, int payloadLength);
 void* allocDirectRawVideoFrame(int payloadLength, char** outPayload);
+void* acquireReusableDirectRawVideoFrame(void** scratchBuf, size_t* scratchCap, int payloadLength, char** outPayload);
+void releaseReusableDirectRawVideoFrame(void* scratchBuf);
 void freeDirectRawVideoFrame(void* token);
 void submitDirectRawVideoFrame(void* token, uint32_t frameIndex, uint32_t rtpTimestamp,
                                uint64_t presentationTimeUs, uint64_t receiveTimeUs,

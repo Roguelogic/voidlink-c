@@ -47,6 +47,7 @@ typedef struct _RTPV_FEC_BLOCK {
     bool completed;
     bool useFastQueuePath;
     bool reportedLostBlock;
+    bool receivedFinalDataPacket;
 } RTPV_FEC_BLOCK, *PRTPV_FEC_BLOCK;
 
 typedef struct _RTPV_FRAME_SLOT {

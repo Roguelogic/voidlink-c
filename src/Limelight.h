@@ -125,10 +125,12 @@ void LiInitializeStreamConfiguration(PSTREAM_CONFIGURATION streamConfig);
 // These identify codec configuration data in the buffer lists
 // of frames identified as IDR frames for H.264 and HEVC formats.
 // For other codecs, all data is marked as BUFFER_TYPE_PICDATA.
-#define BUFFER_TYPE_PICDATA  0x00
-#define BUFFER_TYPE_SPS      0x01
-#define BUFFER_TYPE_PPS      0x02
-#define BUFFER_TYPE_VPS      0x03
+#define BUFFER_TYPE_PICDATA      0x00
+#define BUFFER_TYPE_SPS          0x01
+#define BUFFER_TYPE_PPS          0x02
+#define BUFFER_TYPE_VPS          0x03
+#define BUFFER_TYPE_LOST         0x04
+#define BUFFER_TYPE_RECORD_START 0x05
 
 typedef struct _LENTRY {
     // Pointer to the next entry or NULL if this is the last entry
@@ -208,6 +210,9 @@ typedef struct _DECODE_UNIT {
     // Note: This is not currently parsed from the actual bitstream, so if your
     // client has access to a bitstream parser, prefer that over this field.
     uint8_t colorspace;
+
+    // PyroWave only: leading critical packet count from the short frame header (0 if unknown).
+    uint16_t pyrowaveCriticalPackets;
 } DECODE_UNIT, *PDECODE_UNIT;
 
 // Specifies that the audio stream should be encoded in stereo (default)

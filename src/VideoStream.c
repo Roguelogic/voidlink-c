@@ -33,7 +33,7 @@ static bool receivedFullFrame;
 // Desired number of video packets for the socket receive buffer.
 // Local connections use 4096 packets (~4.5 MB) to absorb WiFi jitter.
 // Remote connections use 8192 packets (~9 MB) for higher RTT and jitter.
-#define RTP_RECV_PACKETS_LOCAL  2048
+#define RTP_RECV_PACKETS_LOCAL  4096
 #define RTP_RECV_PACKETS_REMOTE 8192
 
 // Initialize the video stream
@@ -135,6 +135,11 @@ static int readExactUsbBytes(void* dest, int length, uint64_t receiveStartTimeMs
 
 static void receiveRawUsbVideoLoop(void) {
     uint64_t receiveStartTimeMs = PltGetMillis();
+    const bool reuseRawBuffer =
+        (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0 &&
+        (VideoCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) != 0;
+    void* reusableEntry = NULL;
+    size_t reusableCap = 0;
 
     while (!PltIsThreadInterrupted(&receiveThread)) {
         USB_RAW_VIDEO_FRAME_HEADER header;
@@ -143,10 +148,10 @@ static void receiveRawUsbVideoLoop(void) {
         if (rc < 0) {
             Limelog("USB raw video transport failed while reading header: %d\n", rc);
             ListenerCallbacks.connectionTerminated(rc);
-            return;
+            break;
         }
         if (rc == 0) {
-            return;
+            break;
         }
 
         uint32_t magic = LE32(header.magic);
@@ -157,28 +162,34 @@ static void receiveRawUsbVideoLoop(void) {
             Limelog("USB raw video protocol error: magic=0x%08x payloadLength=%u\n",
                     magic, payloadLength);
             ListenerCallbacks.connectionTerminated(ML_ERROR_VIDEO_TRANSPORT_PROTOCOL);
-            return;
+            break;
         }
 
         char* payload = NULL;
-        void* frameToken = allocDirectRawVideoFrame((int)payloadLength, &payload);
+        void* frameToken = reuseRawBuffer
+            ? acquireReusableDirectRawVideoFrame(&reusableEntry, &reusableCap, (int)payloadLength, &payload)
+            : allocDirectRawVideoFrame((int)payloadLength, &payload);
         if (frameToken == NULL) {
             Limelog("USB raw video malloc(%u) failed\n", payloadLength);
             ListenerCallbacks.connectionTerminated(-1);
-            return;
+            break;
         }
 
         rc = readExactUsbBytes(payload, (int)payloadLength, receiveStartTimeMs, NULL);
         if (rc < 0) {
-            freeDirectRawVideoFrame(frameToken);
+            if (!reuseRawBuffer) {
+                freeDirectRawVideoFrame(frameToken);
+            }
             Limelog("USB raw video transport failed while reading payload (%u bytes): %d\n",
                     payloadLength, rc);
             ListenerCallbacks.connectionTerminated(rc);
-            return;
+            break;
         }
         if (rc == 0) {
-            freeDirectRawVideoFrame(frameToken);
-            return;
+            if (!reuseRawBuffer) {
+                freeDirectRawVideoFrame(frameToken);
+            }
+            break;
         }
 
         uint32_t frameIndex = LE32(header.frameIndex);
@@ -192,6 +203,8 @@ static void receiveRawUsbVideoLoop(void) {
                                   presentationTimeUs, receiveTimeUs,
                                   hostLatencyUs10, hdrActive);
     }
+
+    releaseReusableDirectRawVideoFrame(reusableEntry);
 }
 
 // Receive thread proc
@@ -262,14 +275,34 @@ static void VideoReceiveThreadProc(void* context) {
         else if (RtpvNeedsShortPoll(&rtpQueue)) {
             // Either a lookahead frame (N+1) is buffered behind incomplete frame N,
             // or head frame N has an unrecoverable hole awaiting the brief speculative
-            // reorder grace window. Poll briefly so timers expire promptly.
+            // reorder grace window. Drain already-buffered UDP packets first before
+            // polling so timers expire promptly without double-polling queued packets.
+#ifdef MSG_DONTWAIT
+            do {
+                err = (int)recvfrom(rtpSocket, receiveBuffer, receiveSize, MSG_DONTWAIT, NULL, NULL);
+            } while (err < 0 && LastSocketError() == ECONNREFUSED);
+
+            if (err < 0 &&
+                (LastSocketError() == EWOULDBLOCK ||
+                 LastSocketError() == EAGAIN ||
+                 LastSocketError() == EINTR)) {
+                struct pollfd pfd;
+                pfd.fd = rtpSocket;
+                pfd.events = POLLIN;
+                err = pollSockets(&pfd, 1, 1);
+                if (err > 0) {
+                    err = recvUdpSocket(rtpSocket, receiveBuffer, receiveSize, useSelect);
+                }
+            }
+#else
             struct pollfd pfd;
             pfd.fd = rtpSocket;
             pfd.events = POLLIN;
-            err = pollSockets(&pfd, 1, 2);
+            err = pollSockets(&pfd, 1, 1);
             if (err > 0) {
                 err = recvUdpSocket(rtpSocket, receiveBuffer, receiveSize, useSelect);
             }
+#endif
         }
         else {
             err = recvUdpSocket(rtpSocket, receiveBuffer, receiveSize, useSelect);

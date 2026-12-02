@@ -25,6 +25,13 @@
 // after this much silence so static desktop updates recover via IDR instead of freezing
 #define RTPV_STALL_TIMEOUT_US 60000
 
+// Fast partial-frame flush delay after receiving the final data packet or
+// detecting an unrecoverable PyroWave detail FEC block.
+#define RTPV_PYROWAVE_PARTIAL_SILENCE_US 1000
+// Fast partial-frame silence delay when Block 0 is complete and detail traffic
+// stalls (for example, when the final data packet or trailing detail block was lost).
+#define RTPV_PYROWAVE_PARTIAL_TAIL_SILENCE_US 1500
+
 // RTP packets use a 90 KHz presentation timestamp clock
 #define PTS_DIVISOR 90
 
@@ -75,6 +82,59 @@ static bool hasAnyActiveFrame(PRTP_VIDEO_QUEUE queue) {
 
 static bool isFrameComplete(PRTPV_FRAME_SLOT slot) {
     return slot->active && slot->completedBlockCount == (uint8_t)(slot->lastBlockNumber + 1);
+}
+
+static inline bool isPyrowaveStream(void) {
+    return (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0;
+}
+
+static inline bool canSubmitPartialPyrowaveFrame(PRTPV_FRAME_SLOT frame) {
+    return isPyrowaveStream() && frame->active &&
+           frame->blocks[0].initialized && frame->blocks[0].completed;
+}
+
+static inline bool isPyrowaveBlockUnrecoverable(PRTPV_FEC_BLOCK block) {
+    if (!block->initialized || block->completed) {
+        return false;
+    }
+    return block->missingPackets > block->bufferParityPackets;
+}
+
+static uint64_t getPyrowavePartialSilenceUs(PRTPV_FRAME_SLOT head) {
+    if (!canSubmitPartialPyrowaveFrame(head) || isFrameComplete(head)) {
+        return 0;
+    }
+
+    PRTPV_FEC_BLOCK last = &head->blocks[head->lastBlockNumber];
+    bool hasUnrecoverableDetail = false;
+    bool hasRecoverableFecDetail = false;
+
+    for (uint8_t b = 1; b <= head->lastBlockNumber; b++) {
+        PRTPV_FEC_BLOCK block = &head->blocks[b];
+        if (!block->initialized || block->completed) {
+            continue;
+        }
+        if (isPyrowaveBlockUnrecoverable(block)) {
+            hasUnrecoverableDetail = true;
+        }
+        else if (block->fecPercentage > 0) {
+            hasRecoverableFecDetail = true;
+        }
+    }
+
+    if (hasUnrecoverableDetail) {
+        return RTPV_PYROWAVE_PARTIAL_SILENCE_US;
+    }
+    if (last->initialized && !hasRecoverableFecDetail &&
+        (last->completed || last->receivedFinalDataPacket)) {
+        return RTPV_PYROWAVE_PARTIAL_SILENCE_US;
+    }
+
+    return RTPV_PYROWAVE_PARTIAL_TAIL_SILENCE_US;
+}
+
+static bool isPyrowaveFastPartialReady(PRTPV_FRAME_SLOT head) {
+    return getPyrowavePartialSilenceUs(head) != 0;
 }
 
 static reed_solomon* getCachedReedSolomon(PRTP_VIDEO_QUEUE queue, uint32_t dataShards, uint32_t parityShards) {
@@ -331,7 +391,7 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_FRAME_SLOT frame, PRTPV_FE
 
 static void checkSpeculativeLossForBlock(PRTP_VIDEO_QUEUE queue, PRTPV_FRAME_SLOT frame,
                                          PRTPV_FEC_BLOCK block, uint64_t nowUs) {
-    if (!block->initialized || block->completed) {
+    if (isPyrowaveStream() || !block->initialized || block->completed) {
         return;
     }
 
@@ -805,6 +865,100 @@ static void submitCompletedFrameSlot(PRTP_VIDEO_QUEUE queue, PRTPV_FRAME_SLOT fr
     queue->currentFrameNumber++;
 }
 
+static void submitPartialPyrowaveFrameSlot(PRTP_VIDEO_QUEUE queue, PRTPV_FRAME_SLOT frame) {
+    LC_ASSERT(canSubmitPartialPyrowaveFrame(frame));
+    LC_ASSERT(frame->frameNumber == queue->currentFrameNumber);
+
+    int lostPayloadLength = StreamConfig.packetSize - (int)sizeof(NV_VIDEO_PACKET);
+    if (lostPayloadLength < 0) {
+        lostPayloadLength = 0;
+    }
+
+    for (uint8_t b = 0; b <= frame->lastBlockNumber; b++) {
+        PRTPV_FEC_BLOCK block = &frame->blocks[b];
+        if (block->completed) {
+            LC_ASSERT(block->pendingList.count == 0);
+            while (block->completedList.count > 0) {
+                PRTPV_QUEUE_ENTRY entry = block->completedList.head;
+                LC_ASSERT(!entry->isParity);
+                removeEntryFromList(&block->completedList, entry);
+                queueRtpPacket(entry);
+            }
+        }
+        else if (block->initialized) {
+            reportFinalFrameFecStatus(frame, block);
+
+            PRTPV_QUEUE_ENTRY stackOrdered[256];
+            PRTPV_QUEUE_ENTRY* ordered = NULL;
+            if (block->bufferDataPackets <= 256) {
+                ordered = stackOrdered;
+                memset(ordered, 0, block->bufferDataPackets * sizeof(PRTPV_QUEUE_ENTRY));
+            }
+            else {
+                ordered = calloc(block->bufferDataPackets, sizeof(PRTPV_QUEUE_ENTRY));
+            }
+
+            if (ordered == NULL) {
+                purgeListEntries(&block->pendingList);
+                purgeListEntries(&block->completedList);
+                bool isLast = (b == frame->lastBlockNumber);
+                queueLostRtpPacket(frame->frameNumber, b, frame->lastBlockNumber, isLast, lostPayloadLength);
+                continue;
+            }
+
+            while (block->pendingList.head != NULL) {
+                PRTPV_QUEUE_ENTRY entry = block->pendingList.head;
+                removeEntryFromList(&block->pendingList, entry);
+
+                if (entry->isParity) {
+                    free(entry->packet);
+                    continue;
+                }
+
+                unsigned int index = U16(entry->packet->sequenceNumber - block->bufferLowestSequenceNumber);
+                if (index < block->bufferDataPackets && ordered[index] == NULL) {
+                    ordered[index] = entry;
+                }
+                else {
+                    free(entry->packet);
+                }
+            }
+
+            for (unsigned int i = 0; i < block->bufferDataPackets; i++) {
+                bool isLast = (b == frame->lastBlockNumber && i == block->bufferDataPackets - 1);
+                if (ordered[i] != NULL) {
+                    ordered[i]->receiveTimeUs = frame->firstRecvTimeUs;
+                    queueRtpPacket(ordered[i]);
+                }
+                else {
+                    queueLostRtpPacket(frame->frameNumber, b, frame->lastBlockNumber, isLast, lostPayloadLength);
+                }
+            }
+
+            if (ordered != stackOrdered) {
+                free(ordered);
+            }
+        }
+        else {
+            bool isLast = (b == frame->lastBlockNumber);
+            queueLostRtpPacket(frame->frameNumber, b, frame->lastBlockNumber, isLast, lostPayloadLength);
+        }
+    }
+
+    for (uint8_t b = 0; b <= frame->lastBlockNumber; b++) {
+        memset(&frame->blocks[b], 0, sizeof(frame->blocks[b]));
+    }
+    frame->frameNumber = 0;
+    frame->firstRecvTimeUs = 0;
+    frame->lastRecvTimeUs = 0;
+    frame->lastBlockNumber = 0;
+    frame->completedBlockCount = 0;
+    frame->active = false;
+    frame->reportedLostFrame = false;
+
+    queue->currentFrameNumber++;
+}
+
 static void drainCompletedHeadFrames(PRTP_VIDEO_QUEUE queue) {
     for (;;) {
         PRTPV_FRAME_SLOT head = getFrameSlot(queue, queue->currentFrameNumber);
@@ -818,6 +972,13 @@ static void drainCompletedHeadFrames(PRTP_VIDEO_QUEUE queue) {
 static void dropHeadFrame(PRTP_VIDEO_QUEUE queue, uint64_t nowUs) {
     PRTPV_FRAME_SLOT head = getFrameSlot(queue, queue->currentFrameNumber);
     bool alreadyReported = (head->active && head->reportedLostFrame);
+
+    if (canSubmitPartialPyrowaveFrame(head)) {
+        submitPartialPyrowaveFrameSlot(queue, head);
+        drainCompletedHeadFrames(queue);
+        checkSpeculativeLossForHeadFrame(queue, nowUs);
+        return;
+    }
 
     if (head->active) {
         logAndPurgeIncompleteFrame(head);
@@ -845,6 +1006,21 @@ static void advanceWindowForFrame(PRTP_VIDEO_QUEUE queue, uint32_t targetFrame, 
     while (isBefore32(queue->currentFrameNumber + RTPV_MAX_ACTIVE_FRAMES - 1, targetFrame) &&
            hasAnyActiveFrame(queue)) {
         PRTPV_FRAME_SLOT head = getFrameSlot(queue, queue->currentFrameNumber);
+        if (canSubmitPartialPyrowaveFrame(head)) {
+            if (pendingLossToReport) {
+                notifyFrameLost(lastLostFrame, false);
+                pendingLossToReport = false;
+                hadAlreadyReportedDrop = false;
+            }
+            else if (hadAlreadyReportedDrop) {
+                checkDeferredIdrRequest(true);
+                hadAlreadyReportedDrop = false;
+            }
+            submitPartialPyrowaveFrameSlot(queue, head);
+            drainCompletedHeadFrames(queue);
+            continue;
+        }
+
         bool alreadyReported = (head->active && head->reportedLostFrame);
 
         if (head->active) {
@@ -928,6 +1104,10 @@ bool RtpvNeedsShortPoll(PRTP_VIDEO_QUEUE queue) {
     }
 
     PRTPV_FRAME_SLOT head = getFrameSlot(queue, queue->currentFrameNumber);
+    if (isPyrowaveFastPartialReady(head)) {
+        return true;
+    }
+
     if (head->active && !head->reportedLostFrame && !queue->receivedOosData) {
         for (uint8_t b = 0; b <= head->lastBlockNumber; b++) {
             if (head->blocks[b].initialized && !head->blocks[b].completed &&
@@ -949,6 +1129,21 @@ void RtpvCheckStallTimeout(PRTP_VIDEO_QUEUE queue) {
     }
 
     uint64_t nowUs = getMonotonicUs();
+
+    // Flush PyroWave partial frames promptly once Block 0 is complete and detail
+    // recovery is either unrecoverable or silent past the partial silence window.
+    while (hasAnyActiveFrame(queue)) {
+        PRTPV_FRAME_SLOT head = getFrameSlot(queue, queue->currentFrameNumber);
+        uint64_t partialSilenceUs = getPyrowavePartialSilenceUs(head);
+        if (partialSilenceUs != 0 &&
+            nowUs >= head->lastRecvTimeUs &&
+            nowUs - head->lastRecvTimeUs >= partialSilenceUs) {
+            dropHeadFrame(queue, nowUs);
+        }
+        else {
+            break;
+        }
+    }
 
     // First check if any unrecoverable block on the head frame has outlived the
     // brief speculative reorder grace window.
@@ -1037,13 +1232,20 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
 
     uint64_t nowUs = getMonotonicUs();
 
-    // Expire any cross-frame grace window or stalled head frame when a newer frame arrives
+    // Expire any cross-frame grace window, PyroWave partial silence, or stalled head frame
     if (nvPacket->frameIndex != queue->currentFrameNumber) {
-        if (RtpvHasPendingLookahead(queue)) {
+        PRTPV_FRAME_SLOT head = getFrameSlot(queue, queue->currentFrameNumber);
+        uint64_t partialSilenceUs = getPyrowavePartialSilenceUs(head);
+        if (partialSilenceUs != 0 &&
+            nowUs >= head->lastRecvTimeUs &&
+            nowUs - head->lastRecvTimeUs >= partialSilenceUs) {
+            dropHeadFrame(queue, nowUs);
+        }
+        else if (RtpvHasPendingLookahead(queue)) {
             checkCrossFrameGraceTimeout(queue, nowUs);
         }
         if (nvPacket->frameIndex != queue->currentFrameNumber) {
-            PRTPV_FRAME_SLOT head = getFrameSlot(queue, queue->currentFrameNumber);
+            head = getFrameSlot(queue, queue->currentFrameNumber);
             if (head->active &&
                 nowUs >= head->lastRecvTimeUs &&
                 nowUs - head->lastRecvTimeUs >= RTPV_STALL_TIMEOUT_US) {
@@ -1125,6 +1327,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         block->missingPackets = 0;
         block->useFastQueuePath = true;
         block->reportedLostBlock = false;
+        block->receivedFinalDataPacket = false;
         block->bufferDataPackets = dataPackets;
         block->fecPercentage = fecPercentage;
         block->bufferParityPackets = parityPackets;
@@ -1191,6 +1394,9 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     if (isBefore16(packet->sequenceNumber, block->bufferFirstParitySequenceNumber)) {
         block->receivedDataPackets++;
         LC_ASSERT(block->receivedDataPackets <= block->bufferDataPackets);
+        if (fecIndex == block->bufferDataPackets - 1) {
+            block->receivedFinalDataPacket = true;
+        }
     }
     else {
         block->receivedParityPackets++;
